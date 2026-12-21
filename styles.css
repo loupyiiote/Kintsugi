@@ -256,6 +256,27 @@ code.secret {
   border: 1px dashed var(--border); border-radius: 10px; padding: 0.7rem; font-size: 1rem;
 }
 
+/* Barre d'écoute (mode Tout écouter) — au-dessus de la navigation, jamais piégeante */
+.listen-bar {
+  position: fixed; left: 0; right: 0; z-index: 40;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 0.5rem);
+  display: flex; gap: 0.5rem; align-items: center; justify-content: center; flex-wrap: wrap;
+  padding: 0.5rem 0.6rem;
+  background: var(--surface); border-top: 3px solid var(--accent);
+  box-shadow: 0 -2px 12px rgba(0, 0, 0, 0.18);
+}
+body.has-tabbar .listen-bar { bottom: calc(60px + env(safe-area-inset-bottom, 0px)); }
+.listen-bar .listen-main { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; }
+.listen-bar.collapsed .listen-main { display: none; }
+.listen-btn { min-height: 52px; font-size: 1rem; }
+body.listen-on .contenu { padding-bottom: 12rem; }
+body.listen-on.has-tabbar .contenu { padding-bottom: 13.5rem; }
+/* Passage en cours de lecture : contour + fond (jamais la couleur seule, la voix accompagne) */
+.tts-reading {
+  outline: 3px solid var(--focus); outline-offset: 2px;
+  background: var(--surface-soft); border-radius: 6px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
