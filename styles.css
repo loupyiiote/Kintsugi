@@ -1,4 +1,6 @@
 /* Kintsugi PWA — thème clair blanc par défaut, accents roses ; foncé rose sombre en option */
+/* L'attribut hidden doit toujours masquer, même sur les éléments en flex/grid */
+[hidden] { display: none !important; }
 :root {
   --bg: #ffffff;
   --surface: #ffffff;
