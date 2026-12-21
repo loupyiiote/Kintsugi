@@ -579,6 +579,10 @@ function showReminder(title, text, actions) {
   if (first) first.focus();
 }
 function hideReminder() { $('#reminder-overlay').hidden = true; }
+document.addEventListener('DOMContentLoaded', () => {
+  const closeBtn = document.getElementById('reminder-close');
+  if (closeBtn) closeBtn.addEventListener('click', hideReminder);
+});
 function startReminderEngine() {
   stopReminderEngine();
   checkReminders();
