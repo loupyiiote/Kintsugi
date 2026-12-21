@@ -3,7 +3,7 @@
    Le repli hors ligne sert l'index en cache. */
 'use strict';
 
-const CACHE_VERSION = 'kintsugi-v3';
+const CACHE_VERSION = 'kintsugi-v4';
 const APP_SHELL = [
   './',
   './index.html',
@@ -43,30 +43,24 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  // Réseau d'abord : les corrections arrivent tout de suite quand il y a du réseau.
+  // Le cache ne sert que hors ligne.
   event.respondWith(
-    caches.match(req, { ignoreSearch: true }).then((cached) => {
-      const network = fetch(req).then((res) => {
-        if (res && res.status === 200 && res.type === 'basic') {
-          const copy = res.clone();
-          caches.open(CACHE_VERSION).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      }).catch(() => null);
-
-      if (cached) {
-        // cache-first, mise à jour en arrière-plan
-        event.waitUntil(network.catch(() => null));
-        return cached;
+    fetch(req).then((res) => {
+      if (res && res.status === 200 && res.type === 'basic') {
+        const copy = res.clone();
+        caches.open(CACHE_VERSION).then((cache) => cache.put(req, copy));
       }
-      return network.then((res) => {
-        if (res) return res;
-        // Repli hors ligne : servir l'index en cache pour les navigations
+      return res;
+    }).catch(() =>
+      caches.match(req, { ignoreSearch: true }).then((cached) => {
+        if (cached) return cached;
         if (req.mode === 'navigate') {
           return caches.match('./index.html', { ignoreSearch: true });
         }
         return new Response('', { status: 504, statusText: 'Hors ligne' });
-      });
-    })
+      })
+    )
   );
 });
 
