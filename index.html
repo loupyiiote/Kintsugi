@@ -16,7 +16,7 @@
 <meta name="apple-mobile-web-app-title" content="Kintsugi">
 <meta name="application-name" content="Kintsugi">
 <style>[hidden]{display:none!important}</style>
-<link rel="stylesheet" href="styles.css?v=7">
+<link rel="stylesheet" href="styles.css?v=8">
 </head>
 <body>
 <a class="skip-link" href="#contenu">Aller au contenu</a>
@@ -163,6 +163,16 @@
   </div>
 </div>
 
+<!-- Barre d'écoute (mode Tout écouter) -->
+<div id="listen-bar" class="listen-bar" hidden role="region" aria-label="Barre d'écoute : lecture à voix haute">
+  <span class="listen-main">
+    <button type="button" id="listen-page" class="btn btn-primary listen-btn">🔊 Écouter cette page</button>
+    <button type="button" id="listen-pause" class="btn btn-ghost listen-btn" aria-label="Mettre la lecture en pause" disabled>Pause</button>
+    <button type="button" id="listen-stop" class="btn btn-ghost listen-btn" disabled>Arrêter</button>
+  </span>
+  <button type="button" id="listen-collapse" class="btn btn-ghost listen-btn" aria-expanded="true" aria-label="Réduire la barre d'écoute">Réduire</button>
+</div>
+
 <!-- Navigation basse -->
 <nav id="tabbar" class="tabbar" hidden aria-label="Navigation principale">
   <button type="button" class="tab" data-tab="accueil"><span class="tab-icon" aria-hidden="true">🏠</span><span>Accueil</span></button>
@@ -174,6 +184,6 @@
 
 <p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
 
-<script src="app.js?v=7"></script>
+<script src="app.js?v=8"></script>
 </body>
 </html>
