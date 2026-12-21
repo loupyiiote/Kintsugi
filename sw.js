@@ -3,12 +3,12 @@
    Le repli hors ligne sert l'index en cache. */
 'use strict';
 
-const CACHE_VERSION = 'kintsugi-v7';
+const CACHE_VERSION = 'kintsugi-v8';
 const APP_SHELL = [
   './',
   './index.html',
-  './styles.css?v=7',
-  './app.js?v=7',
+  './styles.css?v=8',
+  './app.js?v=8',
   './manifest.webmanifest',
   './logo.png',
   './icon-192.png',
