@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kintsugi</title>
+<meta name="description" content="Kintsugi — un binôme, des cercles d'écoute, à ton rythme.">
+<meta name="theme-color" content="#db2777">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="favicon.ico" sizes="48x48">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Kintsugi">
+<meta name="application-name" content="Kintsugi">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#contenu">Aller au contenu</a>
+
+<!-- Bandeau d'installation -->
+<div id="install-bar" class="install-bar" hidden>
+  <p id="install-text">Installe Kintsugi sur ton écran d'accueil pour l'ouvrir comme une vraie application.</p>
+  <div class="install-actions">
+    <button type="button" id="install-btn" class="btn btn-primary btn-small" hidden>Installer Kintsugi</button>
+    <button type="button" id="install-close" class="btn btn-ghost btn-small" aria-label="Fermer le bandeau d'installation">Plus tard</button>
+  </div>
+  <p id="install-ios" class="install-ios" hidden>Sur iPhone : touche le bouton <strong>Partager</strong> de Safari, puis <strong>« Sur l'écran d'accueil »</strong>.</p>
+</div>
+
+<!-- Barre du haut -->
+<header id="topbar" class="topbar" hidden>
+  <img src="icon-192.png" alt="" class="topbar-logo" width="36" height="36">
+  <span class="topbar-name">Kintsugi</span>
+  <span id="topbar-profile" class="topbar-profile"></span>
+  <button type="button" id="topbar-jd" class="btn btn-jd btn-small">Jour difficile</button>
+  <button type="button" id="topbar-settings" class="btn btn-ghost btn-small" aria-label="Ouvrir les paramètres">⚙ Paramètres</button>
+</header>
+
+<main id="contenu" class="contenu" tabindex="-1">
+  <!-- Écran de bienvenue -->
+  <section id="screen-welcome" class="screen" aria-labelledby="welcome-title">
+    <div class="welcome">
+      <img src="logo.png" alt="Logo de Kintsugi : une aidante réconforte une personne fatiguée, sa pensée passe des nuages gris au soleil et aux fleurs" class="welcome-logo">
+      <h1 id="welcome-title">Bonjour, bienvenue</h1>
+      <p class="welcome-name">Kintsugi</p>
+      <ul class="promises">
+        <li><span aria-hidden="true">🤝</span> Un binôme qui t'accompagne</li>
+        <li><span aria-hidden="true">💬</span> Des cercles d'écoute</li>
+        <li><span aria-hidden="true">🌸</span> À ton rythme, sans jugement</li>
+      </ul>
+      <button type="button" id="welcome-login" class="btn btn-primary btn-big">Connexion</button>
+      <button type="button" id="welcome-jd" class="btn btn-jd btn-big">Jour difficile</button>
+      <p class="welcome-note">Version PWA : Kintsugi s'installe sur l'écran d'accueil de ton téléphone, Android ou iPhone. Tes données restent sur ce téléphone.</p>
+    </div>
+  </section>
+
+  <!-- Écran de connexion -->
+  <section id="screen-login" class="screen" hidden aria-labelledby="login-title">
+    <h1 id="login-title">Connexion</h1>
+    <p class="screen-sub">Connecte-toi avec ton adresse e-mail ou ton numéro de téléphone. La première fois, tu crées ton mot de passe ici.</p>
+    <form id="login-form" novalidate>
+      <label class="field">
+        <span>Adresse e-mail ou numéro de téléphone</span>
+        <input type="text" id="login-id" autocomplete="username" inputmode="email" required>
+      </label>
+      <label class="field">
+        <span id="login-pw-label">Mot de passe</span>
+        <span class="pw-wrap">
+          <input type="password" id="login-pw" autocomplete="current-password" required>
+          <button type="button" class="btn btn-ghost btn-small" id="login-pw-toggle" aria-label="Afficher ou masquer le mot de passe">Afficher</button>
+        </span>
+      </label>
+      <div id="login-pw2-wrap" hidden>
+        <label class="field">
+          <span>Confirme ton mot de passe (8 caractères minimum)</span>
+          <input type="password" id="login-pw2" autocomplete="new-password">
+        </label>
+      </div>
+      <div id="login-totp-wrap" hidden>
+        <label class="field">
+          <span>Code à 6 chiffres de ton application d'authentification (ou code de secours)</span>
+          <input type="text" id="login-totp" inputmode="numeric" autocomplete="one-time-code">
+        </label>
+      </div>
+      <fieldset class="roles">
+        <legend>Je suis… (tu peux cocher les deux)</legend>
+        <label class="check"><input type="checkbox" id="role-aide"> <span>Je cherche un aidant (personne aidée)</span></label>
+        <label class="check"><input type="checkbox" id="role-aidant"> <span>Je peux aider quelqu'un (aidant)</span></label>
+      </fieldset>
+      <p id="login-error" class="error" role="alert" hidden></p>
+      <button type="submit" id="login-submit" class="btn btn-primary btn-big">Entrer dans Kintsugi</button>
+    </form>
+    <button type="button" id="login-back" class="btn btn-ghost">← Retour à l'accueil</button>
+    <button type="button" id="login-jd" class="btn btn-jd">Jour difficile</button>
+  </section>
+
+  <!-- Écran de verrouillage -->
+  <section id="screen-lock" class="screen" hidden aria-labelledby="lock-title">
+    <div class="lock">
+      <img src="logo.png" alt="" class="welcome-logo small">
+      <h1 id="lock-title">Kintsugi est verrouillé</h1>
+      <p class="screen-sub">Déverrouille avec ton visage, ton empreinte ou ton code PIN.</p>
+      <button type="button" id="lock-bio" class="btn btn-primary btn-big" hidden>Déverrouiller avec Face ID / empreinte</button>
+      <p id="lock-bio-msg" class="info" role="status" hidden></p>
+      <form id="lock-pin-form" novalidate>
+        <label class="field">
+          <span>Code PIN</span>
+          <input type="password" id="lock-pin" inputmode="numeric" autocomplete="off" maxlength="6">
+        </label>
+        <p id="lock-error" class="error" role="alert" hidden></p>
+        <button type="submit" class="btn btn-primary btn-big">Déverrouiller avec le code PIN</button>
+      </form>
+      <button type="button" id="lock-password" class="btn btn-ghost">Utiliser mon mot de passe complet</button>
+      <div class="lock-urgent">
+        <button type="button" id="lock-jd" class="btn btn-jd">Jour difficile</button>
+        <p class="urgent-links">
+          Urgence : <a href="tel:3114">3114</a> · <a href="tel:15">15</a> · <a href="tel:112">112</a>
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- Écrans de l'application (contenu généré par app.js) -->
+  <section id="screen-app" class="screen" hidden>
+    <div id="app-view" aria-live="polite"></div>
+  </section>
+
+  <!-- Jour difficile (accessible sans connexion) -->
+  <section id="screen-jd" class="screen" hidden aria-labelledby="jd-title">
+    <h1 id="jd-title">Jour difficile</h1>
+    <p class="screen-sub">Tu n'es pas seul·e. Respire, on avance pas à pas.</p>
+    <div id="jd-view"></div>
+    <button type="button" id="jd-back" class="btn btn-ghost">← Retour</button>
+  </section>
+</main>
+
+<!-- Fenêtre de rappel (agenda / traitement) -->
+<div id="reminder-overlay" class="overlay" hidden role="alertdialog" aria-labelledby="reminder-title" aria-describedby="reminder-text">
+  <div class="overlay-card">
+    <h2 id="reminder-title">Rappel</h2>
+    <p id="reminder-text"></p>
+    <div id="reminder-actions" class="reminder-actions"></div>
+  </div>
+</div>
+
+<!-- Navigation basse -->
+<nav id="tabbar" class="tabbar" hidden aria-label="Navigation principale">
+  <button type="button" class="tab" data-tab="accueil"><span class="tab-icon" aria-hidden="true">🏠</span><span>Accueil</span></button>
+  <button type="button" class="tab" data-tab="binome"><span class="tab-icon" aria-hidden="true">🤝</span><span>Binôme</span></button>
+  <button type="button" class="tab" data-tab="agenda"><span class="tab-icon" aria-hidden="true">🗓️</span><span>Agenda</span></button>
+  <button type="button" class="tab" data-tab="communaute"><span class="tab-icon" aria-hidden="true">💬</span><span>Communauté</span></button>
+  <button type="button" class="tab" data-tab="plus"><span class="tab-icon" aria-hidden="true">☰</span><span>Plus</span></button>
+</nav>
+
+<p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
+
+<script src="app.js"></script>
+</body>
+</html>
