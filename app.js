@@ -11,6 +11,10 @@
    Tant que SUPABASE_URL est vide, l'application fonctionne en mode local. */
 const SUPABASE_URL = 'https://unrjhidhftleqeruoqra.supabase.co'; // Projet « kintsugi » de Ginette (région Frankfurt)
 const SUPABASE_KEY = 'sb_publishable_Qkd-0ZtXgNzL_6NwSnDY-Q_tgxnQEXT'; // Clé publishable publique (jamais la clé service_role)
+/* Clé publique VAPID des notifications push : elle est publique par nature
+   (le navigateur s'en sert pour vérifier que les notifications viennent
+   bien du serveur Kintsugi). La clé privée reste côté serveur. */
+const VAPID_PUBLIC_KEY = 'BHf_iSyLYrDaSCmwPoNwY1LgPazu_x9h_jNUOeNdnfsw-AdWoJhhGu6Os3DTX5-7eqdbwy1I6eRdVzTiP1CLANM';
 
 /* ============ Utilitaires ============ */
 const $ = (s, r) => (r || document).querySelector(s);
@@ -61,6 +65,8 @@ const defaultState = () => ({
     webauthn: null, // {credId, publicKeyJwk, alg}
     totp: null // {secret, recovery:[hashes]}
   },
+  // Notifications push sur ce téléphone : interrupteur principal + par type.
+  pushPrefs: { enabled: false, humeur: true, soutiens: true, aide: true, agenda: true, traitements: true, fil: true },
   moods: [], // {id, level, fields:{quoi,pourquoi,evenement,besoin}, quick, ts}
   agenda: [], // {id, title, ts, prepare, done, remindAt}
   meds: [], // {id, name, dose, times:['08:00'], note}
@@ -93,6 +99,7 @@ function loadState() {
     return Object.assign(d, parsed, {
       settings: Object.assign(d.settings, parsed.settings || {}),
       security: Object.assign(d.security, parsed.security || {}),
+      pushPrefs: Object.assign(d.pushPrefs, parsed.pushPrefs || {}),
       fiche: Object.assign(d.fiche, parsed.fiche || {}),
       profile: Object.assign(d.profile, parsed.profile || {})
     });
@@ -1105,6 +1112,11 @@ function registerSW() {
       swReloaded = true;
       window.location.reload();
     });
+    navigator.serviceWorker.addEventListener('message', (e) => {
+      const d = e.data || {};
+      if (d.type === 'kintsugi-notif') applyNotifTarget(notifTargetFromUrl(d.url));
+      else if (d.type === 'kintsugi-push-resubscribed') refreshPushState();
+    });
   });
 }
 
@@ -1311,12 +1323,17 @@ function enterApp() {
   goTab('accueil');
   startReminderEngine();
   startPolling();
+  refreshPushState();
+  if (pendingNotifTarget) {
+    const t = pendingNotifTarget; pendingNotifTarget = null;
+    applyNotifTarget(t);
+  }
 }
 async function logout() {
   S.session = false; save();
   stopReminderEngine();
   stopPolling();
-  if (isRemoteEnabled()) await supabaseSignOut();
+  if (isRemoteEnabled()) { await removePushFromServer(); await supabaseSignOut(); }
   showScreen('welcome');
   announce('Tu es déconnecté·e. À bientôt.');
 }
@@ -1414,6 +1431,224 @@ async function askNotifications() {
   if (Notification.permission === 'granted') return 'granted';
   if (Notification.permission === 'denied') return 'denied';
   try { return await Notification.requestPermission(); } catch (e) { return 'denied'; }
+}
+
+/* ============ Notifications push (Web Push) ============
+   Les notifications arrivent dans la barre de notification normale du
+   téléphone (Android et iPhone), même quand Kintsugi est fermée.
+   Sur iPhone, Apple exige que Kintsugi soit installée sur l'écran
+   d'accueil (iOS 16.4 ou plus récent) : on le dit honnêtement. */
+const PUSH_TYPES = [
+  ['humeur', 'Humeur de mon binôme', 'Quand ton binôme partage son humeur'],
+  ['soutiens', 'Soutiens reçus', 'Quand ton binôme répond à ton humeur'],
+  ['aide', 'Demandes d\'aide', 'Quand ton binôme envoie une demande d\'aide'],
+  ['agenda', 'Agenda partagé', 'Quand ton binôme ajoute ou modifie un rendez-vous'],
+  ['traitements', 'Traitements', 'Alerte douce si ton binôme indique un traitement non pris (si tu es son aidant et qu\'il l\'a choisi)'],
+  ['fil', 'Fil doux', 'Quand quelqu\'un soutient ton mot dans le fil doux']
+];
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function arrayBufferToBase64Url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+function pushNeedsInstall() {
+  return isIOS() && !isStandalone();
+}
+async function getPushRegistration() {
+  if (!('serviceWorker' in navigator)) return null;
+  return navigator.serviceWorker.ready;
+}
+async function getCurrentPushSubscription() {
+  const reg = await getPushRegistration();
+  if (!reg || !reg.pushManager) return null;
+  return reg.pushManager.getSubscription();
+}
+function pushSubscriptionBody(sub) {
+  const json = sub.toJSON();
+  return {
+    user_id: currentUserId(),
+    endpoint: json.endpoint,
+    p256dh: json.keys.p256dh,
+    auth: json.keys.auth,
+    prefs: Object.assign({}, S.pushPrefs)
+  };
+}
+async function savePushSubscription(sub) {
+  if (!isRemoteEnabled() || !currentUserId()) return;
+  await apiFetch('/rest/v1/push_subscriptions?on_conflict=user_id,endpoint', {
+    method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+    body: pushSubscriptionBody(sub)
+  });
+}
+async function deletePushSubscriptionRow(endpoint) {
+  if (!isRemoteEnabled() || !currentUserId() || !endpoint) return;
+  await apiFetch('/rest/v1/push_subscriptions?user_id=eq.' + encodeURIComponent(currentUserId()) +
+    '&endpoint=eq.' + encodeURIComponent(endpoint), {
+    method: 'DELETE', prefer: 'return=minimal'
+  });
+}
+async function updatePushPrefsRemote() {
+  const sub = await getCurrentPushSubscription();
+  if (sub) await savePushSubscription(sub);
+}
+/* Active les notifications sur ce téléphone.
+   Retourne : 'active' | 'denied' | 'dismissed' | 'unsupported' | 'needs-install' | 'local'. */
+async function enablePush() {
+  if (!isRemoteEnabled()) return 'local';
+  if (pushNeedsInstall()) return 'needs-install';
+  if (!pushSupported()) return 'unsupported';
+  const perm = await askNotifications();
+  if (perm === 'denied') return 'denied';
+  if (perm !== 'granted') return 'dismissed';
+  const reg = await getPushRegistration();
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY)
+    });
+  }
+  S.pushPrefs.enabled = true; save();
+  await savePushSubscription(sub);
+  return 'active';
+}
+async function disablePush() {
+  S.pushPrefs.enabled = false; save();
+  const sub = await getCurrentPushSubscription().catch(() => null);
+  if (sub) {
+    try { await deletePushSubscriptionRow(sub.endpoint); } catch (e) { /* on désabonne quand même */ }
+    try { await sub.unsubscribe(); } catch (e) { /* rien */ }
+  }
+}
+/* À l'entrée dans l'application : si les notifications sont activées sur
+   ce téléphone, rattache l'abonnement au compte actuel (changement de
+   compte sur le même téléphone, abonnement renouvelé par le navigateur…). */
+async function refreshPushState() {
+  try {
+    if (!isRemoteEnabled() || !currentUserId()) return;
+    if (!S.pushPrefs.enabled) return;
+    if (!pushSupported() || Notification.permission !== 'granted') return;
+    const sub = await getCurrentPushSubscription();
+    if (sub) await savePushSubscription(sub);
+  } catch (e) { /* silencieux : on réessaiera à la prochaine ouverture */ }
+}
+/* À la déconnexion : retire l'abonnement du serveur pour que ce téléphone
+   ne reçoive plus les notifications de ce compte. */
+async function removePushFromServer() {
+  try {
+    const sub = await getCurrentPushSubscription();
+    if (sub) await deletePushSubscriptionRow(sub.endpoint);
+  } catch (e) { /* rien */ }
+}
+/* Lien profond des notifications : #notif-binome, #notif-agenda… */
+let pendingNotifTarget = null;
+function notifTargetFromUrl(url) {
+  const m = /#notif-([a-z]+)/.exec(url || '');
+  return m ? m[1] : null;
+}
+function applyNotifTarget(target) {
+  const map = { binome: 'binome', agenda: 'agenda', communaute: 'communaute', accueil: 'accueil', plus: 'plus' };
+  const tab = map[target];
+  if (!tab) return;
+  if (S.session && !locked) { showScreen('app'); goTab(tab); }
+  else pendingNotifTarget = target;
+}
+/* Section « Notifications » des Paramètres. */
+async function renderNotifications(zone) {
+  if (!zone) return;
+  const rerender = () => renderNotifications(zone);
+  const intro = '<p>Reçois une notification sur ce téléphone quand ton binôme partage son humeur, t\'envoie un soutien, te demande de l\'aide ou modifie votre agenda — même quand Kintsugi est fermée. Les textes restent discrets : aucun détail de santé sur l\'écran verrouillé.</p>';
+  if (!isRemoteEnabled()) {
+    zone.innerHTML = intro + '<p class="notice">Les notifications arrivent avec le serveur Kintsugi : en mode local, tout reste sur ce téléphone et les nouveautés s\'affichent quand tu ouvres l\'application.</p>';
+    return;
+  }
+  if (pushNeedsInstall()) {
+    zone.innerHTML = intro +
+      '<p class="notice"><strong>Sur iPhone, une étape d\'abord :</strong> les notifications ne fonctionnent que si Kintsugi est installée sur ton écran d\'accueil (iOS 16.4 ou plus récent). Ouvre Kintsugi dans Safari, touche <strong>Partager</strong>, puis <strong>« Sur l\'écran d\'accueil »</strong>. Ouvre ensuite Kintsugi depuis son icône et reviens ici pour activer les notifications.</p>';
+    return;
+  }
+  if (!pushSupported()) {
+    zone.innerHTML = intro + '<p class="notice">Ce navigateur ne permet pas les notifications push. Essaie avec Safari sur iPhone (application installée sur l\'écran d\'accueil) ou Chrome sur Android. En attendant, les nouveautés de ton binôme arrivent quand tu ouvres Kintsugi.</p>';
+    return;
+  }
+  const perm = Notification.permission;
+  const sub = perm === 'granted' ? await getCurrentPushSubscription().catch(() => null) : null;
+  const active = S.pushPrefs.enabled && perm === 'granted' && !!sub;
+  const needsRepair = S.pushPrefs.enabled && perm === 'granted' && !sub;
+  let html = intro;
+  if (perm === 'denied') {
+    html += '<p class="notice"><strong>Les notifications sont bloquées pour Kintsugi sur ce téléphone.</strong> Pour les réactiver : sur iPhone, Réglages → Notifications → Kintsugi → Autoriser les notifications. Sur Android, Réglages → Applications → Kintsugi → Notifications. Dans un navigateur, les réglages du site (icône à côté de l\'adresse) permettent aussi de réautoriser les notifications. Reviens ensuite ici.</p>';
+  }
+  html += '<label class="switch-row"><span class="switch-text"><strong>Notifications sur ce téléphone</strong><span class="muted">L\'interrupteur principal. Éteint, aucune notification n\'arrive sur ce téléphone.</span></span>' +
+    '<input type="checkbox" class="switch" id="notif-master" role="switch" aria-checked="' + (S.pushPrefs.enabled && perm !== 'denied') + '"' +
+    (S.pushPrefs.enabled && perm !== 'denied' ? ' checked' : '') + (perm === 'denied' ? ' disabled' : '') + '></label>';
+  html += PUSH_TYPES.map(([key, label, desc]) =>
+    '<label class="switch-row"><span class="switch-text"><strong>' + esc(label) + '</strong><span class="muted">' + esc(desc) + '</span></span>' +
+    '<input type="checkbox" class="switch" id="notif-type-' + key + '" role="switch" aria-checked="' + (S.pushPrefs[key] !== false) + '"' +
+    (S.pushPrefs[key] !== false ? ' checked' : '') + (perm === 'denied' ? ' disabled' : '') + '></label>'
+  ).join('');
+  html += '<p id="notif-msg" class="info" role="status"></p>';
+  if (active) {
+    html += '<p>✅ Les notifications sont actives sur ce téléphone.</p>' +
+      '<button type="button" class="btn btn-ghost btn-big" id="notif-test">Envoyer une notification d\'essai</button>';
+  } else if (needsRepair) {
+    html += '<button type="button" class="btn btn-primary btn-big" id="notif-enable">Réabonner ce téléphone aux notifications</button>';
+  } else if (perm !== 'denied') {
+    html += '<button type="button" class="btn btn-primary btn-big" id="notif-enable">Activer les notifications sur ce téléphone</button>';
+  }
+  zone.innerHTML = html;
+  const msg = $('#notif-msg', zone);
+  const doEnable = async () => {
+    msg.textContent = 'Activation en cours…';
+    try {
+      const r = await enablePush();
+      if (r === 'active') announce('Notifications activées sur ce téléphone.');
+      else if (r === 'denied') announce('Les notifications sont bloquées sur ce téléphone.');
+      else if (r === 'dismissed') announce('La demande du téléphone a été fermée sans réponse.');
+      rerender();
+    } catch (e) {
+      msg.textContent = 'L\'activation n\'a pas abouti. Vérifie ta connexion et réessaie.';
+    }
+  };
+  const enableBtn = $('#notif-enable', zone);
+  if (enableBtn) enableBtn.addEventListener('click', doEnable);
+  const master = $('#notif-master', zone);
+  if (master) master.addEventListener('change', async () => {
+    master.setAttribute('aria-checked', String(master.checked));
+    if (master.checked) { await doEnable(); }
+    else {
+      await disablePush();
+      announce('Notifications éteintes sur ce téléphone.');
+      rerender();
+    }
+  });
+  PUSH_TYPES.forEach(([key]) => {
+    const input = $('#notif-type-' + key, zone);
+    if (!input) return;
+    input.addEventListener('change', async () => {
+      input.setAttribute('aria-checked', String(input.checked));
+      S.pushPrefs[key] = input.checked; save();
+      try { await updatePushPrefsRemote(); }
+      catch (e) { msg.textContent = 'Ton choix est gardé sur ce téléphone, mais n\'a pas pu partir. Il partira à la prochaine ouverture.'; }
+    });
+  });
+  const testBtn = $('#notif-test', zone);
+  if (testBtn) testBtn.addEventListener('click', () => {
+    notify('Kintsugi', 'Voici à quoi ressemble une notification Kintsugi. Tout fonctionne !');
+    msg.textContent = 'Notification d\'essai envoyée : regarde la barre de notifications de ton téléphone.';
+  });
 }
 function showReminder(title, text, actions) {
   $('#reminder-title').textContent = title;
@@ -2530,6 +2765,7 @@ function viewSettings(view) {
     '<p>Taille du texte</p>' + segControl('set-text', [['standard', 'Standard'], ['confort', 'Confort'], ['malvoyance', 'Malvoyance']], S.settings.textsize) +
     '<p class="muted">Les boutons Écouter, les étiquettes pour lecteurs d\'écran et les informations jamais par la couleur seule sont toujours actifs.</p></div>' +
     '<div class="card settings-group"><h2>Sécurité</h2><div id="security-zone"></div></div>' +
+    '<div class="card settings-group"><h2>Notifications</h2><div id="notif-zone"></div></div>' +
     '<div class="card settings-group"><h2>Compte</h2>' +
     '<p>Connecté·e avec : <strong>' + esc(S.account ? S.account.id : '') + '</strong></p>' +
     '<p class="muted">' + (isRemoteEnabled()
@@ -2611,6 +2847,7 @@ function viewSettings(view) {
   });
   $('#acc-logout', view).addEventListener('click', logout);
   renderSecurity($('#security-zone', view));
+  renderNotifications($('#notif-zone', view));
   bindCommon(view);
 }
 async function renderSecurity(zone) {
@@ -2915,7 +3152,14 @@ function init() {
   $('#topbar-settings').addEventListener('click', () => openView(viewSettings));
   $$('#tabbar .tab').forEach((b) => b.addEventListener('click', () => goTab(b.dataset.tab)));
   window.addEventListener('online', () => { flushOutbox().then(() => syncAll()); });
+  window.addEventListener('hashchange', () => {
+    const t = notifTargetFromUrl(location.hash);
+    if (t) applyNotifTarget(t);
+  });
   const start = () => {
+    // Lien profond d'une notification (#notif-binome, #notif-agenda…)
+    const nt = notifTargetFromUrl(location.hash);
+    if (nt) pendingNotifTarget = nt;
     // Raccourcis du manifeste (#jour-difficile, #humeur)
     if (location.hash === '#jour-difficile') openJourDifficile(S.session ? 'app' : 'welcome');
     else if (S.session) maybeLock();
@@ -2941,6 +3185,10 @@ if (typeof module !== 'undefined' && module.exports) {
     loadOutbox, queueOutbox, flushOutbox, moodToLocal, agendaToLocal,
     medToLocal, doseDayString, pushMedRemote, pushDoseRemote,
     pushFicheRemote, syncMeds, syncFiche, syncCommunity, syncRepriseNotes,
-    pushRepriseNote, syncAll
+    pushRepriseNote, syncAll,
+    urlBase64ToUint8Array, arrayBufferToBase64Url, pushSupported,
+    pushNeedsInstall, enablePush, disablePush, refreshPushState,
+    savePushSubscription, pushSubscriptionBody, getCurrentPushSubscription,
+    notifTargetFromUrl, PUSH_TYPES
   };
 }
