@@ -16,7 +16,7 @@
 <meta name="apple-mobile-web-app-title" content="Kintsugi">
 <meta name="application-name" content="Kintsugi">
 <style>[hidden]{display:none!important}</style>
-<link rel="stylesheet" href="styles.css?v=5">
+<link rel="stylesheet" href="styles.css?v=6">
 </head>
 <body>
 <a class="skip-link" href="#contenu">Aller au contenu</a>
@@ -54,15 +54,21 @@
       </ul>
       <button type="button" id="welcome-login" class="btn btn-primary btn-big">Connexion</button>
       <button type="button" id="welcome-jd" class="btn btn-jd btn-big">Jour difficile</button>
-      <p class="welcome-note">Version PWA : Kintsugi s'installe sur l'écran d'accueil de ton téléphone, Android ou iPhone. Tes données restent sur ce téléphone.</p>
+      <p class="welcome-note">Version PWA : Kintsugi s'installe sur l'écran d'accueil de ton téléphone, Android ou iPhone. Ton compte relie ton binôme, où que vous soyez.</p>
     </div>
   </section>
 
   <!-- Écran de connexion -->
   <section id="screen-login" class="screen" hidden aria-labelledby="login-title">
     <h1 id="login-title">Connexion</h1>
-    <p class="screen-sub">Connecte-toi avec ton adresse e-mail ou ton numéro de téléphone. La première fois, tu crées ton mot de passe ici.</p>
+    <p class="screen-sub">Connecte-toi avec ton adresse e-mail. La première fois, tu crées ton compte ici : c'est ce compte qui reliera ton binôme.</p>
     <form id="login-form" novalidate>
+      <div id="login-name-wrap" hidden>
+        <label class="field">
+          <span>Ton prénom (celui que ton binôme verra)</span>
+          <input type="text" id="login-name" autocomplete="given-name">
+        </label>
+      </div>
       <label class="field">
         <span>Adresse e-mail ou numéro de téléphone</span>
         <input type="text" id="login-id" autocomplete="username" inputmode="email" required>
@@ -91,9 +97,18 @@
         <label class="check"><input type="checkbox" id="role-aide"> <span>Je cherche un aidant (personne aidée)</span></label>
         <label class="check"><input type="checkbox" id="role-aidant"> <span>Je peux aider quelqu'un (aidant)</span></label>
       </fieldset>
+      <div id="login-disorders-wrap" hidden>
+        <fieldset class="roles">
+          <legend>Mes troubles / situations (au choix, sans diagnostic)</legend>
+          <div id="login-disorders"></div>
+        </fieldset>
+      </div>
       <p id="login-error" class="error" role="alert" hidden></p>
+      <p id="login-info" class="info" role="status" hidden></p>
       <button type="submit" id="login-submit" class="btn btn-primary btn-big">Entrer dans Kintsugi</button>
     </form>
+    <button type="button" id="login-mode-toggle" class="btn btn-ghost" hidden>Je n'ai pas encore de compte : en créer un</button>
+    <button type="button" id="login-forgot" class="btn btn-ghost" hidden>Mot de passe oublié ?</button>
     <button type="button" id="login-back" class="btn btn-ghost">← Retour à l'accueil</button>
     <button type="button" id="login-jd" class="btn btn-jd">Jour difficile</button>
   </section>
@@ -159,6 +174,6 @@
 
 <p id="sr-status" class="sr-only" role="status" aria-live="polite"></p>
 
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </body>
 </html>
