@@ -1,5 +1,16 @@
-/* Kintsugi PWA — logique complète, données 100 % locales (localStorage). */
+/* Kintsugi PWA — logique complète.
+   Données synchronisées via Supabase quand le branchement ci-dessous est
+   rempli ; sinon, repli propre sur le mode local (localStorage), comme avant. */
 'use strict';
+
+/* ============ Branchement Supabase (À REMPLIR) ============
+   Remplir ces deux valeurs avec celles du projet Supabase « kintsugi »
+   (Settings > API) : l'URL du projet et la clé PUBLIQUE.
+   Clé publique acceptée : « publishable » (sb_publishable_…) ou ancienne
+   clé « anon » (eyJ…). Ne jamais mettre ici de clé secret / service_role.
+   Tant que SUPABASE_URL est vide, l'application fonctionne en mode local. */
+const SUPABASE_URL = 'https://unrjhidhftleqeruoqra.supabase.co'; // Projet « kintsugi » de Ginette (région Frankfurt)
+const SUPABASE_KEY = 'sb_publishable_Qkd-0ZtXgNzL_6NwSnDY-Q_tgxnQEXT'; // Clé publishable publique (jamais la clé service_role)
 
 /* ============ Utilitaires ============ */
 const $ = (s, r) => (r || document).querySelector(s);
@@ -55,11 +66,23 @@ const defaultState = () => ({
   meds: [], // {id, name, dose, times:['08:00'], note}
   medDoses: [], // {id, medId, ts, status:'pris'|'plus_tard'|'non_pris', reason}
   fiche: { qui: '', allergies: '', sante: '', aide: '', eviter: '', personnes: '', updatedAt: null },
+  ficheShared: [], // sections de la fiche partagées avec l'aidant (choix de la personne)
+  partnerFiche: null, // fiche du partenaire visible par l'aidant (sections partagées seulement)
+  partnerMeds: [], // traitements du partenaire avec alerte douce activée (vue aidant)
+  circleIds: {}, // nom du cercle -> identifiant serveur
   binomes: [], // {id, prenom, role, contract, energy, helps:[{id,text,ts,done}]}
   circlesJoined: [],
   filDoux: [], // {id, text, ts, supports:{la:0,crois:0,courage:0}}
+  profile: { display_name: '', disorders: [], aide_profile: {}, aidant_profile: {} },
   installDismissed: false
 });
+/* Troubles / situations proposés au choix (information, jamais un diagnostic). */
+const DISORDER_OPTIONS = [
+  'Dépression', 'Anxiété', 'Trouble bipolaire', 'Borderline',
+  'TDI et dissociation', 'ATDS', 'TDAH', 'Autisme',
+  'Troubles du comportement alimentaire', 'Deuil', 'Jeunes adultes',
+  'Reconstruction après un choc', 'Autre situation'
+];
 let S = loadState();
 function loadState() {
   try {
@@ -70,12 +93,702 @@ function loadState() {
     return Object.assign(d, parsed, {
       settings: Object.assign(d.settings, parsed.settings || {}),
       security: Object.assign(d.security, parsed.security || {}),
-      fiche: Object.assign(d.fiche, parsed.fiche || {})
+      fiche: Object.assign(d.fiche, parsed.fiche || {}),
+      profile: Object.assign(d.profile, parsed.profile || {})
     });
   } catch (e) { return defaultState(); }
 }
 function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) { /* stockage plein : on continue en mémoire */ }
+}
+
+/* ============ Couche réseau Supabase (fetch direct, aucun SDK) ============ */
+const SESSION_KEY = 'kintsugi-session';
+const OUTBOX_KEY = 'kintsugi-outbox';
+function isRemoteEnabled() {
+  return typeof SUPABASE_URL === 'string' && SUPABASE_URL.trim().length > 0
+    && typeof SUPABASE_KEY === 'string' && SUPABASE_KEY.trim().length > 0;
+}
+function supabaseBase() { return SUPABASE_URL.trim().replace(/\/+$/, ''); }
+function isLegacyKey() { return SUPABASE_KEY.trim().indexOf('eyJ') === 0; }
+function loadSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) { return null; }
+}
+function saveSession(sess) {
+  try {
+    if (sess) localStorage.setItem(SESSION_KEY, JSON.stringify(sess));
+    else localStorage.removeItem(SESSION_KEY);
+  } catch (e) { /* stockage indisponible */ }
+}
+function sessionFromAuthResponse(data) {
+  if (!data || !data.access_token) return null;
+  return {
+    access_token: data.access_token,
+    refresh_token: data.refresh_token || null,
+    expires_at: data.expires_at || (Math.floor(Date.now() / 1000) + (data.expires_in || 3600)),
+    user: data.user || null
+  };
+}
+function sessionExpired(sess) {
+  if (!sess || !sess.access_token) return true;
+  const expMs = (sess.expires_at || 0) * 1000;
+  return expMs > 0 && expMs < Date.now() + 60000;
+}
+function supabaseHeaders(useSession) {
+  const h = { apikey: SUPABASE_KEY.trim(), 'Content-Type': 'application/json' };
+  const sess = loadSession();
+  if (useSession && sess && sess.access_token) {
+    h.Authorization = 'Bearer ' + sess.access_token;
+  } else if (isLegacyKey()) {
+    // Ancienne clé anon (JWT) : elle sert aussi de Bearer quand on est déconnecté.
+    h.Authorization = 'Bearer ' + SUPABASE_KEY.trim();
+  }
+  // Clé publishable (sb_publishable_…) déconnecté : en-tête apikey seul,
+  // Authorization n'apparaît qu'avec le jeton de session de l'utilisateur.
+  return h;
+}
+function localModeError() {
+  const err = new Error('Mode local : le serveur Kintsugi n\'est pas encore branché.');
+  err.code = 'LOCAL_MODE';
+  return err;
+}
+function softNetworkError() {
+  const err = new Error('Pas de connexion pour l\'instant. Tes informations restent sur ce téléphone et partiront dès que le réseau reviendra.');
+  err.code = 'NETWORK';
+  return err;
+}
+function softServerError(status, payload) {
+  const raw = (payload && (payload.msg || payload.message || payload.error_description || payload.error)) || '';
+  let msg = 'Le serveur n\'a pas pu répondre comme prévu. Réessaie dans un moment.';
+  if (status === 400 && /already registered|already exists/i.test(raw)) msg = 'Un compte existe déjà avec cette adresse e-mail. Connecte-toi, ou utilise « Mot de passe oublié ? ».';
+  else if (/invalid login credentials/i.test(raw)) msg = 'Cette adresse e-mail ou ce mot de passe ne correspond pas. Réessaie tranquillement.';
+  else if (/email not confirmed/i.test(raw)) msg = 'Ton adresse e-mail n\'est pas encore confirmée. Vérifie ta boîte e-mail, puis connecte-toi.';
+  else if (/password/i.test(raw) && status === 422) msg = 'Ce mot de passe est trop court ou trop simple. Choisis-en un d\'au moins 8 caractères.';
+  else if (/invitation introuvable/i.test(raw)) msg = 'Ce code d\'invitation ne correspond à aucune invitation valide : il est peut-être expiré ou déjà utilisé.';
+  else if (/propre invitation/i.test(raw)) msg = 'On ne peut pas accepter sa propre invitation. Partage ce code avec ton proche.';
+  else if (status === 401 || status === 403) msg = 'Ta session a expiré. Reconnecte-toi pour continuer.';
+  else if (status === 409) msg = 'C\'est déjà fait : rien de plus à envoyer.';
+  const err = new Error(msg);
+  err.status = status;
+  err.raw = raw;
+  return err;
+}
+async function parseResponse(res) {
+  const text = await res.text();
+  if (!text) return null;
+  try { return JSON.parse(text); } catch (e) { return text; }
+}
+/* Appels Auth (/auth/v1/…). useSession=true pour logout et /user. */
+async function authFetch(path, opts) {
+  if (!isRemoteEnabled()) throw localModeError();
+  const o = opts || {};
+  let res;
+  try {
+    res = await fetch(supabaseBase() + path, {
+      method: o.method || 'POST',
+      headers: Object.assign(supabaseHeaders(!!o.useSession), o.headers || {}),
+      body: o.body == null ? undefined : JSON.stringify(o.body)
+    });
+  } catch (e) { throw softNetworkError(); }
+  const data = await parseResponse(res);
+  if (!res.ok) throw softServerError(res.status, data);
+  return data;
+}
+let refreshPromise = null;
+async function refreshSession() {
+  const sess = loadSession();
+  if (!sess || !sess.refresh_token) return null;
+  if (refreshPromise) return refreshPromise;
+  refreshPromise = (async () => {
+    try {
+      const data = await authFetch('/auth/v1/token?grant_type=refresh_token', { body: { refresh_token: sess.refresh_token } });
+      const fresh = sessionFromAuthResponse(data);
+      if (fresh) { saveSession(fresh); return fresh; }
+      return null;
+    } catch (e) {
+      saveSession(null);
+      return null;
+    } finally { refreshPromise = null; }
+  })();
+  return refreshPromise;
+}
+async function ensureFreshSession() {
+  const sess = loadSession();
+  if (!sess) return null;
+  if (!sessionExpired(sess)) return sess;
+  return refreshSession();
+}
+/* Appels données (/rest/v1/…), avec session utilisateur et un réessai après rafraîchissement. */
+async function apiFetch(path, opts) {
+  if (!isRemoteEnabled()) throw localModeError();
+  const o = opts || {};
+  const sess = await ensureFreshSession();
+  if (!sess) {
+    const err = new Error('Ta session a expiré. Reconnecte-toi pour continuer.');
+    err.code = 'SESSION_EXPIRED';
+    throw err;
+  }
+  async function attempt() {
+    let res;
+    try {
+      res = await fetch(supabaseBase() + path, {
+        method: o.method || 'GET',
+        headers: Object.assign(supabaseHeaders(true), o.prefer ? { Prefer: o.prefer } : {}, o.headers || {}),
+        body: o.body == null ? undefined : JSON.stringify(o.body)
+      });
+    } catch (e) { throw softNetworkError(); }
+    const data = await parseResponse(res);
+    if (!res.ok) throw softServerError(res.status, data);
+    return data;
+  }
+  try {
+    return await attempt();
+  } catch (e) {
+    if (e && e.status === 401) {
+      const fresh = await refreshSession();
+      if (fresh) return attempt();
+    }
+    throw e;
+  }
+}
+function currentUserId() {
+  const sess = loadSession();
+  return sess && sess.user ? sess.user.id : null;
+}
+function currentUserEmail() {
+  const sess = loadSession();
+  return sess && sess.user ? (sess.user.email || '') : '';
+}
+/* Validation douce de l'identifiant : e-mail uniquement côté serveur pour l'instant. */
+function loginIdentifierError(id) {
+  const v = String(id || '').trim();
+  if (!v) return 'Indique ton adresse e-mail.';
+  if (v.indexOf('@') === -1) {
+    return 'Pour l\'instant, la connexion se fait avec une adresse e-mail (pas encore par numéro de téléphone). Indique ton adresse e-mail.';
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) return 'Cette adresse e-mail semble incomplète. Vérifie-la doucement.';
+  return null;
+}
+async function supabaseSignUp(email, password, displayName) {
+  const data = await authFetch('/auth/v1/signup', {
+    body: { email, password, data: { display_name: displayName || '' } }
+  });
+  const sess = sessionFromAuthResponse(data);
+  if (sess) {
+    saveSession(sess);
+    return { ok: true, session: sess, needsConfirmation: false };
+  }
+  // Confirmation e-mail activée : compte créé sans session.
+  return {
+    ok: true,
+    session: null,
+    needsConfirmation: true,
+    message: 'Vérifie ta boîte e-mail pour confirmer ton compte, puis connecte-toi.'
+  };
+}
+async function supabaseSignIn(email, password) {
+  const data = await authFetch('/auth/v1/token?grant_type=password', { body: { email, password } });
+  const sess = sessionFromAuthResponse(data);
+  if (!sess) throw softServerError(400, data);
+  saveSession(sess);
+  return { ok: true, session: sess };
+}
+async function supabaseSignOut() {
+  try { await authFetch('/auth/v1/logout', { useSession: true, body: {} }); } catch (e) { /* on ferme localement quand même */ }
+  saveSession(null);
+}
+async function supabaseRecover(email) {
+  await authFetch('/auth/v1/recover', { body: { email } });
+  return { ok: true };
+}
+async function supabaseUpdatePassword(newPassword) {
+  await authFetch('/auth/v1/user', { method: 'PUT', useSession: true, body: { password: newPassword } });
+  return { ok: true };
+}
+/* ---- File d'attente hors ligne (écritures à renvoyer) ---- */
+function loadOutbox() {
+  try { return JSON.parse(localStorage.getItem(OUTBOX_KEY) || '[]'); } catch (e) { return []; }
+}
+function saveOutbox(list) {
+  try { localStorage.setItem(OUTBOX_KEY, JSON.stringify(list)); } catch (e) { /* rien */ }
+}
+function queueOutbox(entry) {
+  const list = loadOutbox();
+  list.push(Object.assign({ ts: Date.now() }, entry));
+  saveOutbox(list);
+}
+async function flushOutbox() {
+  if (!isRemoteEnabled() || !loadSession()) return;
+  const list = loadOutbox();
+  if (!list.length) return;
+  const remaining = [];
+  for (const entry of list) {
+    try {
+      const data = await apiFetch(entry.path, { method: entry.method, body: entry.body, prefer: entry.prefer });
+      if (entry.kind === 'mood' && entry.localId && Array.isArray(data) && data[0]) {
+        const m = S.moods.find((x) => x.id === entry.localId);
+        if (m) { m.id = data[0].id; m._pending = false; }
+      }
+      if (entry.kind === 'agenda' && entry.localId && Array.isArray(data) && data[0]) {
+        const ev = S.agenda.find((x) => x.id === entry.localId);
+        if (ev) { ev.id = data[0].id; ev._pending = false; }
+      }
+      if (entry.kind === 'med' && entry.localId && Array.isArray(data) && data[0]) {
+        const med = S.meds.find((x) => x.id === entry.localId);
+        if (med) {
+          const oldId = med.id;
+          med.id = data[0].id; med.remote = true; med._pending = false;
+          S.medDoses.forEach((d) => { if (d.medId === oldId) d.medId = med.id; });
+        }
+      }
+      if (entry.kind === 'post' && entry.localId && Array.isArray(data) && data[0]) {
+        const p = S.filDoux.find((x) => x.id === entry.localId);
+        if (p) { p.id = data[0].id; p.remote = true; p.author_id = currentUserId(); }
+      }
+    } catch (e) {
+      if (e && e.code === 'NETWORK') remaining.push(entry);
+      /* autre erreur : on abandonne l'entrée, l'instantané local reste affiché */
+    }
+  }
+  saveOutbox(remaining);
+  save();
+}
+/* ---- Profil ---- */
+async function fetchMyProfile() {
+  const uidUser = currentUserId();
+  if (!uidUser) return null;
+  const rows = await apiFetch('/rest/v1/profiles?id=eq.' + encodeURIComponent(uidUser) + '&select=*');
+  return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+async function ensureMyProfile(patch) {
+  const uidUser = currentUserId();
+  if (!uidUser) return null;
+  let profile = await fetchMyProfile();
+  if (!profile) {
+    // Le déclencheur serveur crée normalement la ligne ; repli si elle manque encore.
+    const created = await apiFetch('/rest/v1/profiles', {
+      method: 'POST', prefer: 'return=representation',
+      body: Object.assign({ id: uidUser }, patch || {})
+    });
+    profile = Array.isArray(created) ? created[0] : created;
+    return profile;
+  }
+  if (patch && Object.keys(patch).length) {
+    const updated = await apiFetch('/rest/v1/profiles?id=eq.' + encodeURIComponent(uidUser), {
+      method: 'PATCH', prefer: 'return=representation', body: patch
+    });
+    profile = Array.isArray(updated) && updated[0] ? updated[0] : profile;
+  }
+  return profile;
+}
+function applyProfileToState(profile) {
+  if (!profile) return;
+  S.profile = {
+    display_name: profile.display_name || '',
+    disorders: profile.disorders || [],
+    aide_profile: profile.aide_profile || {},
+    aidant_profile: profile.aidant_profile || {}
+  };
+  if (!S.account) S.account = { id: currentUserEmail(), remote: true, uid: profile.id, roles: { aide: false, aidant: false } };
+  S.account.roles = { aide: !!profile.is_aide, aidant: !!profile.is_aidant };
+  if (S.activeProfile === 'aidant' && !S.account.roles.aidant && S.account.roles.aide) S.activeProfile = 'aide';
+  if (S.activeProfile === 'aide' && !S.account.roles.aide && S.account.roles.aidant) S.activeProfile = 'aidant';
+  save();
+}
+/* ---- Binômes, invitations ---- */
+function generateInvitationCode() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; // sans caractères confus (I, L, O, 0, 1)
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let code = '';
+  for (let i = 0; i < 8; i++) code += alphabet[bytes[i] % alphabet.length];
+  return code;
+}
+function normalizeInvitationCode(code) {
+  return String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+async function createInvitation(invitedRole, message) {
+  const code = generateInvitationCode();
+  const rows = await apiFetch('/rest/v1/invitations', {
+    method: 'POST', prefer: 'return=representation',
+    body: { code, inviter_id: currentUserId(), invited_role: invitedRole, message: message || '' }
+  });
+  return Array.isArray(rows) && rows[0] ? rows[0] : { code, invited_role: invitedRole };
+}
+async function getInvitation(code) {
+  const rows = await apiFetch('/rest/v1/rpc/get_invitation', {
+    method: 'POST', body: { p_code: normalizeInvitationCode(code) }
+  });
+  return Array.isArray(rows) && rows[0] ? rows[0] : null;
+}
+async function acceptInvitation(code) {
+  const data = await apiFetch('/rest/v1/rpc/accept_invitation', {
+    method: 'POST', body: { p_code: normalizeInvitationCode(code) }
+  });
+  return data; // identifiant du binôme créé ou rejoint
+}
+async function syncBinomes() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const mine = await apiFetch('/rest/v1/binome_members?user_id=eq.' + encodeURIComponent(uidUser) + '&select=role,binome_id,binomes(id,contract,energy,paused)');
+  const remote = [];
+  for (const row of (Array.isArray(mine) ? mine : [])) {
+    const b = row.binomes || {};
+    const members = await apiFetch('/rest/v1/binome_members?binome_id=eq.' + encodeURIComponent(row.binome_id) + '&select=role,user_id,profiles(display_name)');
+    const partner = (Array.isArray(members) ? members : []).find((m) => m.user_id !== uidUser);
+    remote.push({
+      id: row.binome_id,
+      remote: true,
+      myRole: row.role,
+      partnerId: partner ? partner.user_id : null,
+      prenom: partner && partner.profiles ? (partner.profiles.display_name || 'Ton proche') : 'Ton proche',
+      role: partner ? partner.role : (row.role === 'aide' ? 'aidant' : 'aide'),
+      contract: b.contract && b.contract.texte ? b.contract.texte : '',
+      energy: b.energy || 3,
+      paused: !!b.paused,
+      helps: []
+    });
+  }
+  const localOnly = S.binomes.filter((x) => !x.remote);
+  S.binomes = remote.concat(localOnly);
+  save();
+}
+async function patchBinome(binomeId, patch) {
+  return apiFetch('/rest/v1/binomes?id=eq.' + encodeURIComponent(binomeId), {
+    method: 'PATCH', prefer: 'return=representation', body: patch
+  });
+}
+/* ---- Humeurs ---- */
+function moodToLocal(row) {
+  const fields = row.fields || {};
+  return {
+    id: row.id,
+    remote: true,
+    binome_id: row.binome_id,
+    author_id: row.author_id,
+    level: row.level,
+    fields: {
+      quoi: fields.quoi || '', pourquoi: fields.pourquoi || '',
+      evenement: fields.evenement || '', besoin: fields.besoin || ''
+    },
+    quick: Array.isArray(fields.quick) ? fields.quick : [],
+    ts: new Date(row.created_at).getTime(),
+    supports: { la: 0, crois: 0, courage: 0 },
+    mySupports: []
+  };
+}
+async function syncMoods() {
+  const remoteBinomes = S.binomes.filter((b) => b.remote);
+  if (!remoteBinomes.length) return;
+  let all = [];
+  for (const b of remoteBinomes) {
+    const rows = await apiFetch('/rest/v1/moods?binome_id=eq.' + encodeURIComponent(b.id) + '&order=created_at.desc&limit=30');
+    all = all.concat((Array.isArray(rows) ? rows : []).map(moodToLocal));
+  }
+  if (all.length) {
+    const ids = all.map((m) => m.id).join(',');
+    try {
+      const supports = await apiFetch('/rest/v1/mood_supports?mood_id=in.(' + ids + ')&select=mood_id,author_id,kind');
+      const me = currentUserId();
+      (Array.isArray(supports) ? supports : []).forEach((s) => {
+        const m = all.find((x) => x.id === s.mood_id);
+        if (!m) return;
+        if (m.supports[s.kind] != null) m.supports[s.kind]++;
+        if (s.author_id === me) m.mySupports.push(s.kind);
+      });
+    } catch (e) { /* les soutiens réessaieront au prochain cycle */ }
+  }
+  const pending = S.moods.filter((m) => m._pending);
+  // Les humeurs notées avant le branchement (mode local) restent visibles.
+  const localHistory = S.moods.filter((m) => !m.remote && !m._pending);
+  S.moods = all.sort((a, b2) => a.ts - b2.ts).concat(localHistory, pending)
+    .sort((a, b2) => a.ts - b2.ts);
+  save();
+}
+async function sendMoodRemote(binomeId, level, fields, quick) {
+  const body = {
+    binome_id: binomeId,
+    author_id: currentUserId(),
+    level,
+    fields: {
+      quoi: fields.quoi || '', pourquoi: fields.pourquoi || '',
+      evenement: fields.evenement || '', besoin: fields.besoin || '',
+      quick: Array.isArray(quick) ? quick : []
+    }
+  };
+  const rows = await apiFetch('/rest/v1/moods', { method: 'POST', prefer: 'return=representation', body });
+  return Array.isArray(rows) && rows[0] ? moodToLocal(rows[0]) : null;
+}
+async function sendMoodSupport(moodId, kind) {
+  return apiFetch('/rest/v1/mood_supports', {
+    method: 'POST', prefer: 'return=representation',
+    body: { mood_id: moodId, author_id: currentUserId(), kind }
+  });
+}
+/* ---- Agenda partagé ---- */
+function agendaToLocal(row) {
+  return {
+    id: row.id, remote: true, binome_id: row.binome_id, created_by: row.created_by,
+    title: row.title, ts: new Date(row.ts).getTime(), prepare: row.prepare || '', done: !!row.done
+  };
+}
+async function syncAgenda() {
+  const remoteBinomes = S.binomes.filter((b) => b.remote);
+  if (!remoteBinomes.length) return;
+  let all = [];
+  for (const b of remoteBinomes) {
+    const rows = await apiFetch('/rest/v1/agenda_events?binome_id=eq.' + encodeURIComponent(b.id) + '&order=ts.asc');
+    all = all.concat((Array.isArray(rows) ? rows : []).map(agendaToLocal));
+  }
+  const localOnly = S.agenda.filter((e) => !e.remote);
+  S.agenda = all.concat(localOnly);
+  save();
+}
+/* ---- Demandes d'aide ---- */
+async function syncHelps() {
+  for (const b of S.binomes.filter((x) => x.remote)) {
+    const rows = await apiFetch('/rest/v1/help_requests?binome_id=eq.' + encodeURIComponent(b.id) + '&order=created_at.desc');
+    b.helps = (Array.isArray(rows) ? rows : []).map((r) => ({
+      id: r.id, remote: true, text: r.message, ts: new Date(r.created_at).getTime(), done: !!r.resolved_at, author_id: r.author_id
+    }));
+  }
+  save();
+}
+/* ---- Traitements et prises ---- */
+function medToLocal(row) {
+  return {
+    id: row.id, remote: true, owner_id: row.owner_id, binome_id: row.binome_id || null,
+    name: row.name, dose: row.dose || '', times: Array.isArray(row.times) ? row.times : [],
+    note: row.note || '', alert_aidant: !!row.alert_aidant
+  };
+}
+function doseDayString(dayTs) {
+  const d = new Date(dayTs);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+async function syncMeds() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const rows = await apiFetch('/rest/v1/meds?owner_id=eq.' + encodeURIComponent(uidUser) + '&order=created_at.asc');
+  const remote = (Array.isArray(rows) ? rows : []).map(medToLocal);
+  const pending = S.meds.filter((m) => m._pending);
+  S.meds = remote.concat(pending);
+  const since = new Date(); since.setDate(since.getDate() - 13);
+  const doses = await apiFetch('/rest/v1/med_doses?owner_id=eq.' + encodeURIComponent(uidUser) + '&day=gte.' + doseDayString(since.getTime()) + '&order=created_at.asc');
+  const remoteDoses = (Array.isArray(doses) ? doses : []).map((r) => ({
+    id: r.id, remote: true, medId: r.med_id, slot: r.slot,
+    day: new Date(r.day + 'T00:00:00').getTime(), ts: new Date(r.created_at).getTime(), status: r.status
+  }));
+  const localDoses = S.medDoses.filter((d) => !d.remote);
+  S.medDoses = remoteDoses.concat(localDoses);
+  // Vue aidant : traitements du partenaire dont l'alerte douce est activée.
+  S.partnerMeds = [];
+  for (const b of S.binomes.filter((x) => x.remote && x.myRole === 'aidant' && x.partnerId)) {
+    try {
+      const pmeds = await apiFetch('/rest/v1/meds?owner_id=eq.' + encodeURIComponent(b.partnerId) + '&alert_aidant=eq.true');
+      for (const pm of (Array.isArray(pmeds) ? pmeds : [])) {
+        const todayDoses = await apiFetch('/rest/v1/med_doses?med_id=eq.' + encodeURIComponent(pm.id) + '&day=eq.' + doseDayString(Date.now()));
+        S.partnerMeds.push({
+          binome_id: b.id, prenom: b.prenom, name: pm.name, dose: pm.dose || '',
+          times: Array.isArray(pm.times) ? pm.times : [],
+          today: (Array.isArray(todayDoses) ? todayDoses : []).map((d) => ({ slot: d.slot, status: d.status }))
+        });
+      }
+    } catch (e) { /* réessaiera au prochain cycle */ }
+  }
+  save();
+}
+async function pushMedRemote(med) {
+  const b = pickBinomeForMood();
+  const body = {
+    owner_id: currentUserId(), binome_id: b ? b.id : null,
+    name: med.name, dose: med.dose || '', times: med.times, note: med.note || '',
+    alert_aidant: !!med.alert_aidant
+  };
+  const rows = await apiFetch('/rest/v1/meds', { method: 'POST', prefer: 'return=representation', body });
+  return Array.isArray(rows) && rows[0] ? medToLocal(rows[0]) : null;
+}
+async function pushDoseRemote(med, slot, day, status) {
+  const body = { med_id: med.id, owner_id: currentUserId(), slot, day: doseDayString(day), status };
+  return apiFetch('/rest/v1/med_doses?on_conflict=med_id,slot,day', {
+    method: 'POST', prefer: 'resolution=merge-duplicates,return=representation', body
+  });
+}
+/* ---- Fiche incident ---- */
+const FICHE_SECTIONS = [
+  ['qui', 'Qui je suis'], ['allergies', 'Allergies (et quoi faire)'],
+  ['sante', 'Traitements et santé importante'], ['aide', 'Ce qui m\'aide en crise'],
+  ['eviter', 'À éviter'], ['personnes', 'Personnes à prévenir']
+];
+async function pushFicheRemote() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const sections = {};
+  FICHE_SECTIONS.forEach(([k]) => { sections[k] = S.fiche[k] || ''; });
+  await apiFetch('/rest/v1/incident_cards', {
+    method: 'POST', prefer: 'resolution=merge-duplicates,return=representation',
+    body: { user_id: uidUser, sections, shared_sections: S.ficheShared || [], updated_at: new Date().toISOString() }
+  });
+}
+async function syncFiche() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const rows = await apiFetch('/rest/v1/incident_cards?user_id=eq.' + encodeURIComponent(uidUser) + '&select=*');
+  const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+  const localTs = S.fiche.updatedAt || 0;
+  if (row) {
+    const remoteTs = new Date(row.updated_at).getTime();
+    if (remoteTs > localTs) {
+      const sec = row.sections || {};
+      S.fiche = {
+        qui: sec.qui || '', allergies: sec.allergies || '', sante: sec.sante || '',
+        aide: sec.aide || '', eviter: sec.eviter || '', personnes: sec.personnes || '',
+        updatedAt: remoteTs
+      };
+      S.ficheShared = Array.isArray(row.shared_sections) ? row.shared_sections : [];
+    } else if (localTs > remoteTs) {
+      await pushFicheRemote();
+    }
+  } else if (localTs) {
+    await pushFicheRemote();
+  }
+  // Vue aidant : la fiche du partenaire, limitée aux sections qu'il partage.
+  S.partnerFiche = null;
+  for (const b of S.binomes.filter((x) => x.remote && x.myRole === 'aidant' && x.partnerId)) {
+    try {
+      const prows = await apiFetch('/rest/v1/incident_cards?user_id=eq.' + encodeURIComponent(b.partnerId) + '&select=*');
+      const prow = Array.isArray(prows) && prows[0] ? prows[0] : null;
+      if (prow) {
+        const shared = Array.isArray(prow.shared_sections) ? prow.shared_sections : [];
+        const sec = prow.sections || {};
+        const visible = {};
+        shared.forEach((k) => { if (sec[k]) visible[k] = sec[k]; });
+        S.partnerFiche = { prenom: b.prenom, sections: visible, updatedAt: new Date(prow.updated_at).getTime() };
+      }
+    } catch (e) { /* réessaiera au prochain cycle */ }
+  }
+  save();
+}
+/* ---- Communauté : cercles et fil doux ---- */
+async function syncCommunity() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const circles = await apiFetch('/rest/v1/circles?select=id,name&order=name.asc');
+  S.circleIds = {};
+  (Array.isArray(circles) ? circles : []).forEach((c) => { S.circleIds[c.name] = c.id; });
+  const mine = await apiFetch('/rest/v1/circle_members?user_id=eq.' + encodeURIComponent(uidUser) + '&select=circle_id');
+  const byId = {};
+  Object.keys(S.circleIds).forEach((n) => { byId[S.circleIds[n]] = n; });
+  S.circlesJoined = (Array.isArray(mine) ? mine : []).map((m) => byId[m.circle_id]).filter(Boolean);
+  const posts = await apiFetch('/rest/v1/posts?select=id,author_id,body,created_at&order=created_at.desc&limit=50');
+  const remotePosts = (Array.isArray(posts) ? posts : []).map((p) => ({
+    id: p.id, remote: true, author_id: p.author_id, text: p.body,
+    ts: new Date(p.created_at).getTime(), supports: { la: 0, crois: 0, courage: 0 }, mySupports: [], authorName: ''
+  }));
+  if (remotePosts.length) {
+    const ids = remotePosts.map((p) => p.id).join(',');
+    try {
+      const sup = await apiFetch('/rest/v1/post_supports?post_id=in.(' + ids + ')&select=post_id,author_id,kind');
+      (Array.isArray(sup) ? sup : []).forEach((s) => {
+        const p = remotePosts.find((x) => x.id === s.post_id);
+        if (!p) return;
+        if (p.supports[s.kind] != null) p.supports[s.kind]++;
+        if (s.author_id === uidUser) p.mySupports.push(s.kind);
+      });
+    } catch (e) { /* réessaiera */ }
+    try {
+      const authorIds = Array.from(new Set(remotePosts.map((p) => p.author_id)));
+      const names = await apiFetch('/rest/v1/rpc/get_display_names', { method: 'POST', body: { p_ids: authorIds } });
+      const nameById = {};
+      (Array.isArray(names) ? names : []).forEach((n) => { nameById[n.id] = n.display_name; });
+      remotePosts.forEach((p) => { p.authorName = nameById[p.author_id] || ''; });
+    } catch (e) { /* correctif prénoms pas encore appliqué : affichage sans prénom */ }
+  }
+  const localPosts = S.filDoux.filter((p) => !p.remote);
+  S.filDoux = remotePosts.concat(localPosts).sort((a, b) => a.ts - b.ts);
+  save();
+}
+/* ---- Notes « reprendre le fil » ---- */
+async function syncRepriseNotes() {
+  const uidUser = currentUserId();
+  if (!uidUser) return;
+  const rows = await apiFetch('/rest/v1/reprise_notes?user_id=eq.' + encodeURIComponent(uidUser) + '&order=created_at.asc&limit=100');
+  const key = 'kintsugi-reprise-notes';
+  let notes = [];
+  try { notes = JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) { notes = []; }
+  const seen = new Set(notes.map((n) => n.text + '|' + n.ts));
+  (Array.isArray(rows) ? rows : []).forEach((r) => {
+    const ts = new Date(r.created_at).getTime();
+    if (!seen.has(r.body + '|' + ts)) notes.push({ text: r.body, ts, remote: true });
+  });
+  notes.sort((a, b) => a.ts - b.ts);
+  try { localStorage.setItem(key, JSON.stringify(notes.slice(-100))); } catch (e) { /* rien */ }
+}
+async function pushRepriseNote(text) {
+  return apiFetch('/rest/v1/reprise_notes', {
+    method: 'POST', prefer: 'return=representation',
+    body: { user_id: currentUserId(), body: text }
+  });
+}
+
+/* ---- Synchronisation complète + polling ---- */
+let syncInFlight = false;
+async function syncAll() {
+  if (!isRemoteEnabled() || !loadSession() || syncInFlight) return;
+  syncInFlight = true;
+  try {
+    await flushOutbox();
+    const profile = await fetchMyProfile();
+    if (profile) applyProfileToState(profile);
+    await syncBinomes();
+    await syncMoods();
+    await syncAgenda();
+    await syncHelps();
+    // Chaque domaine réessaiera au cycle suivant si le réseau flanche.
+    try { await syncMeds(); } catch (e) { /* traitements : prochain cycle */ }
+    try { await syncFiche(); } catch (e) { /* fiche : prochain cycle */ }
+    try { await syncCommunity(); } catch (e) { /* communauté : prochain cycle */ }
+    try { await syncRepriseNotes(); } catch (e) { /* notes : prochain cycle */ }
+    save();
+  } catch (e) {
+    if (e && e.code === 'SESSION_EXPIRED') {
+      S.session = false; save();
+      showScreen('welcome');
+      announce('Ta session a expiré. Reconnecte-toi pour continuer.');
+    }
+    /* hors ligne : l'instantané local reste affiché */
+  } finally { syncInFlight = false; }
+}
+let pollTimer = null;
+function startPolling() {
+  stopPolling();
+  if (!isRemoteEnabled()) return;
+  pollTimer = setInterval(async () => {
+    if (locked || document.hidden || !S.session) return;
+    await syncAll();
+    const active = document.activeElement;
+    const typing = active && /INPUT|TEXTAREA|SELECT/.test(active.tagName || '');
+    if (!typing && !$('#screen-app').hidden) renderApp();
+  }, 20000);
+}
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+function remoteBinomesForRole(role) {
+  return S.binomes.filter((b) => b.remote && b.myRole === role);
+}
+function pickBinomeForMood() {
+  const mine = remoteBinomesForRole('aide');
+  if (mine.length) return mine[0];
+  const any = S.binomes.filter((b) => b.remote);
+  return any.length ? any[0] : null;
+}
+function binomeName(binomeId) {
+  const b = S.binomes.find((x) => x.id === binomeId);
+  return b ? b.prenom : '';
 }
 
 /* ============ Cryptographie (WebCrypto) ============ */
@@ -397,6 +1110,32 @@ function registerSW() {
 
 /* ============ Connexion ============ */
 let loginNeedsTotp = false;
+let loginMode = 'login'; // 'login' | 'signup' (mode serveur uniquement)
+let pendingRemoteFinish = null;
+function selectedDisorders(container) {
+  return $$('input[type="checkbox"][data-disorder]:checked', container).map((c) => c.value);
+}
+function renderDisorderChoices(container, selected) {
+  if (!container) return;
+  container.innerHTML = DISORDER_OPTIONS.map((name) =>
+    '<label class="check"><input type="checkbox" data-disorder value="' + esc(name) + '"' +
+    ((selected || []).includes(name) ? ' checked' : '') + '> <span>' + esc(name) + '</span></label>'
+  ).join('');
+}
+function setLoginMode(mode) {
+  loginMode = mode;
+  const signup = mode === 'signup';
+  $('#login-pw2-wrap').hidden = !signup;
+  const nameWrap = $('#login-name-wrap');
+  if (nameWrap) nameWrap.hidden = !signup;
+  const disWrap = $('#login-disorders-wrap');
+  if (disWrap) disWrap.hidden = !signup;
+  $('#login-pw-label').textContent = signup ? 'Crée ton mot de passe' : 'Mot de passe';
+  $('#login-submit').textContent = signup ? 'Créer mon compte' : 'Entrer dans Kintsugi';
+  const toggle = $('#login-mode-toggle');
+  if (toggle) toggle.textContent = signup ? 'J\'ai déjà un compte : me connecter' : 'Je n\'ai pas encore de compte : en créer un';
+  $('#login-title').textContent = signup ? 'Créer mon compte' : 'Connexion';
+}
 function setupLogin() {
   const form = $('#login-form');
   const pwToggle = $('#login-pw-toggle');
@@ -406,15 +1145,68 @@ function setupLogin() {
     pw.type = show ? 'text' : 'password';
     pwToggle.textContent = show ? 'Masquer' : 'Afficher';
   });
-  $('#login-id').addEventListener('input', () => {
-    const isNew = !S.account || S.account.id !== $('#login-id').value.trim().toLowerCase();
-    $('#login-pw2-wrap').hidden = !isNew;
-    $('#login-pw-label').textContent = isNew ? 'Crée ton mot de passe' : 'Mot de passe';
-  });
+  renderDisorderChoices($('#login-disorders'), S.profile.disorders);
+  const modeToggle = $('#login-mode-toggle');
+  if (modeToggle) {
+    modeToggle.hidden = !isRemoteEnabled();
+    modeToggle.addEventListener('click', () => setLoginMode(loginMode === 'signup' ? 'login' : 'signup'));
+  }
+  const forgot = $('#login-forgot');
+  if (forgot) {
+    forgot.hidden = !isRemoteEnabled();
+    forgot.addEventListener('click', async () => {
+      const err = $('#login-error'); const info = $('#login-info');
+      err.hidden = true;
+      const id = $('#login-id').value.trim().toLowerCase();
+      const idErr = loginIdentifierError(id);
+      if (idErr) { err.textContent = idErr; err.hidden = false; announce(idErr); return; }
+      try {
+        await supabaseRecover(id);
+        const msg = 'Si un compte existe avec cette adresse, tu vas recevoir un e-mail pour choisir un nouveau mot de passe. Pense à regarder aussi dans les courriers indésirables.';
+        if (info) { info.textContent = msg; info.hidden = false; }
+        announce(msg);
+      } catch (e2) {
+        err.textContent = e2.message; err.hidden = false; announce(e2.message);
+      }
+    });
+  }
+  if (isRemoteEnabled()) setLoginMode('login');
+  else {
+    $('#login-id').addEventListener('input', () => {
+      const isNew = !S.account || S.account.id !== $('#login-id').value.trim().toLowerCase();
+      $('#login-pw2-wrap').hidden = !isNew;
+      $('#login-pw-label').textContent = isNew ? 'Crée ton mot de passe' : 'Mot de passe';
+    });
+  }
+  async function checkTotpStep(fail) {
+    if (S.security.totp && !loginNeedsTotp) {
+      loginNeedsTotp = true;
+      $('#login-totp-wrap').hidden = false;
+      $('#login-submit').textContent = 'Valider le code';
+      announce('Mot de passe accepté. Entre maintenant ton code à 6 chiffres.');
+      $('#login-totp').focus();
+      return false;
+    }
+    if (S.security.totp && loginNeedsTotp) {
+      const code = $('#login-totp').value.trim();
+      const okTotp = await verifyTotp(S.security.totp.secret, code);
+      let okRecovery = false;
+      if (!okTotp) {
+        const h = await sha256Hex(code.toUpperCase());
+        const idx = S.security.totp.recovery.indexOf(h);
+        if (idx >= 0) { okRecovery = true; S.security.totp.recovery.splice(idx, 1); }
+      }
+      if (!okTotp && !okRecovery) { fail("Ce code n'est pas valide. Vérifie ton application d'authentification et réessaie."); return false; }
+      loginNeedsTotp = false;
+    }
+    return true;
+  }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const err = $('#login-error');
+    const info = $('#login-info');
     err.hidden = true;
+    if (info) info.hidden = true;
     const id = $('#login-id').value.trim().toLowerCase();
     const pw = $('#login-pw').value;
     const aide = $('#role-aide').checked;
@@ -423,6 +1215,74 @@ function setupLogin() {
     if (!id) return fail('Indique ton adresse e-mail ou ton numéro de téléphone.');
     if (!aide && !aidant) return fail('Choisis au moins un rôle : personne aidée, aidant, ou les deux.');
 
+    /* ---- Mode serveur (Supabase branché) ---- */
+    if (isRemoteEnabled()) {
+      const idErr = loginIdentifierError(id);
+      if (idErr) return fail(idErr);
+      if (pendingRemoteFinish) {
+        if (!(await checkTotpStep(fail))) return;
+        const finish = pendingRemoteFinish;
+        pendingRemoteFinish = null;
+        await finish();
+        return;
+      }
+      try {
+        if (loginMode === 'signup') {
+          const pw2 = $('#login-pw2').value;
+          if (pw.length < 8) return fail('Ton mot de passe doit faire au moins 8 caractères.');
+          if (pw !== pw2) return fail('Les deux mots de passe ne sont pas identiques. Réessaie doucement.');
+          const displayName = ($('#login-name') ? $('#login-name').value.trim() : '');
+          const disorders = selectedDisorders($('#login-disorders'));
+          const result = await supabaseSignUp(id, pw, displayName);
+          if (result.needsConfirmation) {
+            setLoginMode('login');
+            if (info) { info.textContent = result.message; info.hidden = false; }
+            announce(result.message);
+            return;
+          }
+          const finishSignup = async () => {
+            S.account = { id, remote: true, uid: currentUserId(), roles: { aide, aidant }, createdAt: Date.now() };
+            S.activeProfile = aide ? 'aide' : 'aidant';
+            S.session = true; save();
+            const profile = await ensureMyProfile({
+              display_name: displayName, is_aide: aide, is_aidant: aidant, disorders,
+              aide_profile: {}, aidant_profile: {}
+            });
+            applyProfileToState(profile);
+            await syncAll();
+            enterApp();
+            announce('Bienvenue dans Kintsugi. Ton compte est créé : tu peux maintenant inviter ton proche dans l\'onglet Binôme.');
+          };
+          if (S.security.totp) { pendingRemoteFinish = finishSignup; if (!(await checkTotpStep(fail))) return; pendingRemoteFinish = null; }
+          await finishSignup();
+          return;
+        }
+        await supabaseSignIn(id, pw);
+        const finishLogin = async () => {
+          S.account = { id, remote: true, uid: currentUserId(), roles: { aide, aidant } };
+          S.session = true; save();
+          let profile = await fetchMyProfile();
+          if (!profile) {
+            profile = await ensureMyProfile({ display_name: '', is_aide: aide, is_aidant: aidant, disorders: S.profile.disorders || [] });
+          } else if ((aide && !profile.is_aide) || (aidant && !profile.is_aidant)) {
+            profile = await ensureMyProfile({ is_aide: aide || profile.is_aide, is_aidant: aidant || profile.is_aidant });
+          }
+          applyProfileToState(profile);
+          if (aide) S.activeProfile = 'aide'; else if (aidant) S.activeProfile = 'aidant';
+          save();
+          await syncAll();
+          enterApp();
+          announce('Bon retour dans Kintsugi.');
+        };
+        if (S.security.totp) { pendingRemoteFinish = finishLogin; if (!(await checkTotpStep(fail))) return; pendingRemoteFinish = null; }
+        await finishLogin();
+        return;
+      } catch (e2) {
+        return fail(e2 && e2.message ? e2.message : 'La connexion n\'a pas pu aboutir. Réessaie dans un moment.');
+      }
+    }
+
+    /* ---- Mode local (serveur non branché) : comportement d'origine ---- */
     if (!S.account || S.account.id !== id) {
       const pw2 = $('#login-pw2').value;
       if (pw.length < 8) return fail('Ton mot de passe doit faire au moins 8 caractères.');
@@ -438,26 +1298,7 @@ function setupLogin() {
     const hash = await hashSecret(pw, S.account.salt);
     if (hash !== S.account.hash) return fail("Ce mot de passe ne correspond pas. Réessaie tranquillement.");
     S.account.roles = { aide: aide || S.account.roles.aide, aidant: aidant || S.account.roles.aidant };
-    if (S.security.totp && !loginNeedsTotp) {
-      loginNeedsTotp = true;
-      $('#login-totp-wrap').hidden = false;
-      $('#login-submit').textContent = 'Valider le code';
-      announce('Mot de passe accepté. Entre maintenant ton code à 6 chiffres.');
-      $('#login-totp').focus();
-      return;
-    }
-    if (S.security.totp && loginNeedsTotp) {
-      const code = $('#login-totp').value.trim();
-      const okTotp = await verifyTotp(S.security.totp.secret, code);
-      let okRecovery = false;
-      if (!okTotp) {
-        const h = await sha256Hex(code.toUpperCase());
-        const idx = S.security.totp.recovery.indexOf(h);
-        if (idx >= 0) { okRecovery = true; S.security.totp.recovery.splice(idx, 1); }
-      }
-      if (!okTotp && !okRecovery) return fail("Ce code n'est pas valide. Vérifie ton application d'authentification et réessaie.");
-      loginNeedsTotp = false;
-    }
+    if (!(await checkTotpStep(fail))) return;
     S.session = true; save();
     enterApp();
   });
@@ -469,10 +1310,13 @@ function enterApp() {
   showScreen('app');
   goTab('accueil');
   startReminderEngine();
+  startPolling();
 }
-function logout() {
+async function logout() {
   S.session = false; save();
   stopReminderEngine();
+  stopPolling();
+  if (isRemoteEnabled()) await supabaseSignOut();
   showScreen('welcome');
   announce('Tu es déconnecté·e. À bientôt.');
 }
@@ -536,8 +1380,11 @@ function setupLock() {
     }
   });
   $('#lock-password').addEventListener('click', () => {
+    // Mot de passe complet = nouvelle connexion complète (Supabase si branché).
     S.session = false; save();
+    if (isRemoteEnabled()) saveSession(null);
     showScreen('login');
+    if (S.account && S.account.id) $('#login-id').value = S.account.id;
   });
   $('#lock-jd').addEventListener('click', () => openJourDifficile('lock'));
   document.addEventListener('visibilitychange', () => {
@@ -614,8 +1461,8 @@ function checkReminders() {
       showReminder('C\'est bientôt l\'heure',
         ev.title + ' à ' + fmtTime(ev.ts) + (ev.prepare ? '. À préparer / apporter : ' + ev.prepare : ''),
         [
-          { label: "J'ai compris", primary: true, fn: () => { ev.done = true; save(); renderApp(); } },
-          { label: 'Je pars maintenant', fn: () => { ev.done = true; save(); renderApp(); } },
+          { label: "J'ai compris", primary: true, fn: () => { markAgendaDone(ev); } },
+          { label: 'Je pars maintenant', fn: () => { markAgendaDone(ev); } },
           { label: 'Rappelle-moi dans 10 minutes', fn: () => { snoozed[key] = Date.now() + 10 * 60000; ev._shown = false; } },
           { label: "J'ai besoin d'aide", jd: true, fn: () => openJourDifficile('app') }
         ]);
@@ -647,10 +1494,18 @@ function checkReminders() {
   }
 }
 function recordDose(med, slot, day, status) {
-  S.medDoses.push({ id: uid(), medId: med.id, slot, day, ts: Date.now(), status });
+  const dose = { id: uid(), medId: med.id, slot, day, ts: Date.now(), status };
+  S.medDoses.push(dose);
   save();
   announce(status === 'pris' ? 'Prise notée. Bravo de prendre soin de toi.' : 'Noté, sans jugement.');
   renderApp();
+  if (isRemoteEnabled() && loadSession() && med.remote) {
+    pushDoseRemote(med, slot, day, status).then(() => { dose.remote = true; save(); }).catch((e) => {
+      if (e && e.code === 'NETWORK') {
+        queueOutbox({ kind: 'dose', method: 'POST', path: '/rest/v1/med_doses?on_conflict=med_id,slot,day', prefer: 'resolution=merge-duplicates,return=representation', body: { med_id: med.id, owner_id: currentUserId(), slot, day: doseDayString(day), status } });
+      }
+    });
+  }
 }
 
 /* ============ Vue Accueil ============ */
@@ -678,8 +1533,14 @@ function nextDose() {
   }
   return best;
 }
+function partnerLastMood() {
+  const me = currentUserId();
+  const others = S.moods.filter((m) => m.remote && m.author_id && m.author_id !== me);
+  return others.length ? others[others.length - 1] : null;
+}
 function viewAccueil(view) {
   const mood = lastMood();
+  const partnerMood = S.activeProfile === 'aidant' ? partnerLastMood() : null;
   const ev = nextEvent();
   const dose = nextDose();
   view.innerHTML =
@@ -690,6 +1551,12 @@ function viewAccueil(view) {
         '<p class="mood-word">' + esc(MOOD_STEPS[mood.level - 1].w) + ' <span class="muted">(' + mood.level + '/10, ' + esc(fmtTime(mood.ts)) + ')</span></p>'
       : '<p>Tu n\'as pas encore indiqué ton humeur aujourd\'hui.</p>') +
     '<button type="button" class="btn btn-primary btn-big" data-action="go-mood">' + (mood ? 'Mettre à jour mon humeur' : 'Dire comment je vais') + '</button></div>' +
+    (partnerMood
+      ? '<div class="card"><h2>L\'humeur de ' + esc(binomeName(partnerMood.binome_id) || 'la personne que tu aides') + '</h2>' +
+        '<p class="mood-emoji" aria-hidden="true">' + MOOD_STEPS[partnerMood.level - 1].e + '</p>' +
+        '<p class="mood-word">' + esc(MOOD_STEPS[partnerMood.level - 1].w) + ' <span class="muted">(' + partnerMood.level + '/10, ' + esc(fmtDateTime(partnerMood.ts)) + ')</span></p>' +
+        '<button type="button" class="btn btn-primary" data-action="go-mood">Voir et soutenir</button></div>'
+      : '') +
     '<div class="card"><h2>Prochain rendez-vous</h2>' +
     (ev
       ? '<p><strong>' + esc(ev.title) + '</strong><br>' + esc(fmtDateTime(ev.ts)) + ' — ' + esc(countdownText(ev.ts)) + '</p>' +
@@ -705,7 +1572,9 @@ function viewAccueil(view) {
     '<button type="button" class="btn btn-jd btn-big" data-action="go-jd">Jour difficile</button></div>' +
     '<div class="card"><h2>Découvrir</h2><p>Des fiches simples pour comprendre les troubles, sans diagnostic.</p>' +
     '<button type="button" class="btn btn-ghost" data-action="go-fiches">Voir les fiches des troubles</button></div>' +
-    '<p class="notice">Version PWA : tes données restent sur ce téléphone, sans synchronisation entre téléphones pour l\'instant.</p>';
+    '<p class="notice">' + (isRemoteEnabled()
+      ? 'Ton compte est relié au serveur Kintsugi : ton binôme voit ton humeur et votre agenda partagé. Les traitements, la fiche incident et la communauté restent pour l\'instant sur ce téléphone.'
+      : 'Version PWA : tes données restent sur ce téléphone, sans synchronisation entre téléphones pour l\'instant.') + '</p>';
   bindCommon(view);
 }
 
@@ -713,10 +1582,18 @@ function viewAccueil(view) {
 function viewMood(view) {
   let level = 6;
   const quickSel = new Set();
+  const moodBinomes = S.binomes.filter((b) => b.remote);
   view.innerHTML =
     backBtn('Accueil') +
-    '<h1>Comment je vais ?</h1><p class="screen-sub">Fais glisser la barre, du plus mal au meilleur. Ton humeur est notée sur ce téléphone et partagée avec ton binôme quand vous serez connectés.</p>' +
+    '<h1>Comment je vais ?</h1><p class="screen-sub">Fais glisser la barre, du plus mal au meilleur.' +
+    (isRemoteEnabled() && moodBinomes.length
+      ? ' Ton humeur part tout de suite vers ton binôme.'
+      : ' Ton humeur est notée sur ce téléphone' + (isRemoteEnabled() ? ' ; crée un binôme dans l\'onglet Binôme pour l\'envoyer à ton aidant.' : ' et partagée avec ton binôme quand vous serez connectés.')) + '</p>' +
     '<div class="card">' +
+    (isRemoteEnabled() && moodBinomes.length > 1
+      ? '<label class="field"><span>Envoyer à quel binôme ?</span><select id="mood-binome">' +
+        moodBinomes.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.prenom) + '</option>').join('') + '</select></label>'
+      : '') +
     '<p class="mood-emoji" id="mood-emoji" aria-hidden="true">🙂</p>' +
     '<p class="mood-word" id="mood-word">Ça va (6/10)</p>' +
     '<label class="field"><span>Mon humeur</span>' +
@@ -764,44 +1641,152 @@ function viewMood(view) {
   $('#mood-minus', view).addEventListener('click', () => { level = Math.max(1, level - 1); refresh(); });
   $('#mood-plus', view).addEventListener('click', () => { level = Math.min(10, level + 1); refresh(); });
   ['quoi', 'pourquoi', 'evenement', 'besoin'].forEach((k) => $('#mood-' + k, view).addEventListener('input', refresh));
-  $('#mood-send', view).addEventListener('click', () => {
+  $('#mood-send', view).addEventListener('click', async () => {
     const fields = {
       quoi: $('#mood-quoi', view).value.trim(), pourquoi: $('#mood-pourquoi', view).value.trim(),
       evenement: $('#mood-evenement', view).value.trim(), besoin: $('#mood-besoin', view).value.trim()
     };
+    const quick = Array.from(quickSel);
     const hasText = Object.values(fields).some(Boolean) || quickSel.size > 0;
     if (level <= 5 && !hasText) {
       const err = $('#mood-error', view);
       err.textContent = 'Ajoute quelques mots ou choisis une phrase rapide : ton aidant comprendra mieux.';
       err.hidden = false; return;
     }
-    S.moods.push({ id: uid(), level, fields, quick: Array.from(quickSel), ts: Date.now() });
+    const err = $('#mood-error', view);
+    err.hidden = true;
+    const binomeSel = $('#mood-binome', view);
+    const target = isRemoteEnabled()
+      ? (binomeSel ? S.binomes.find((b) => b.id === binomeSel.value) : pickBinomeForMood())
+      : null;
+    if (isRemoteEnabled() && target) {
+      try {
+        const sent = await sendMoodRemote(target.id, level, fields, quick);
+        if (sent) S.moods.push(sent);
+        save();
+        announce('Humeur envoyée à ' + target.prenom + ' : ' + MOOD_STEPS[level - 1].w + '. Merci de prendre soin de toi.');
+        currentView = null; goTab('accueil');
+        return;
+      } catch (e2) {
+        if (e2 && e2.code === 'NETWORK') {
+          const local = { id: uid(), level, fields, quick, ts: Date.now(), _pending: true, binome_id: target.id, supports: { la: 0, crois: 0, courage: 0 }, mySupports: [] };
+          S.moods.push(local);
+          queueOutbox({
+            kind: 'mood', localId: local.id, method: 'POST', path: '/rest/v1/moods', prefer: 'return=representation',
+            body: { binome_id: target.id, author_id: currentUserId(), level, fields: { quoi: fields.quoi, pourquoi: fields.pourquoi, evenement: fields.evenement, besoin: fields.besoin, quick } }
+          });
+          save();
+          announce('Pas de connexion : ton humeur est gardée sur ce téléphone et partira dès que le réseau reviendra.');
+          currentView = null; goTab('accueil');
+          return;
+        }
+        err.textContent = e2 && e2.message ? e2.message : 'Ton humeur n\'a pas pu partir. Réessaie dans un moment.';
+        err.hidden = false;
+        return;
+      }
+    }
+    S.moods.push({ id: uid(), level, fields, quick, ts: Date.now() });
     save();
-    announce('Humeur envoyée : ' + MOOD_STEPS[level - 1].w + '. Merci de prendre soin de toi.');
+    announce(isRemoteEnabled()
+      ? 'Humeur notée sur ce téléphone. Crée un binôme pour l\'envoyer à ton aidant.'
+      : 'Humeur envoyée : ' + MOOD_STEPS[level - 1].w + '. Merci de prendre soin de toi.');
     currentView = null; goTab('accueil');
   });
   const hist = $('#mood-history', view);
-  const items = S.moods.slice().reverse().slice(0, 14);
-  hist.innerHTML = items.length ? items.map((m) => {
-    const detail = [m.quick && m.quick.join(', '), m.fields && m.fields.quoi].filter(Boolean).join(' — ');
-    return '<li>' + MOOD_STEPS[m.level - 1].e + ' <strong>' + esc(MOOD_STEPS[m.level - 1].w) + '</strong> (' + m.level + '/10) · ' + esc(fmtDateTime(m.ts)) +
-      (detail ? '<br><span class="muted">' + esc(detail) + '</span>' : '') + '</li>';
-  }).join('') : '<li class="muted">Aucune humeur envoyée pour l\'instant.</li>';
+  const items = S.moods.slice().reverse().slice(0, 20);
+  const me = currentUserId();
+  hist.innerHTML = items.length ? '' : '<li class="muted">Aucune humeur envoyée pour l\'instant.</li>';
+  items.forEach((m) => {
+    const li = document.createElement('li');
+    const mine = !m.remote || m.author_id === me;
+    const detail = [m.quick && m.quick.join(', '), m.fields && m.fields.quoi, m.fields && m.fields.besoin ? 'Besoin : ' + m.fields.besoin : ''].filter(Boolean).join(' — ');
+    li.innerHTML = MOOD_STEPS[m.level - 1].e + ' <strong>' + esc(MOOD_STEPS[m.level - 1].w) + '</strong> (' + m.level + '/10) · ' +
+      (mine ? 'moi' : esc(binomeName(m.binome_id) || 'mon binôme')) + ' · ' + esc(fmtDateTime(m.ts)) +
+      (m._pending ? ' <span class="muted">(en attente d\'envoi)</span>' : '') +
+      (detail ? '<br><span class="muted">' + esc(detail) + '</span>' : '');
+    if (m.remote && !mine) {
+      const row = document.createElement('div'); row.className = 'row';
+      [['la', 'Je suis là'], ['crois', 'Je te crois'], ['courage', 'Courage']].forEach(([kind, label]) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'btn btn-ghost btn-small';
+        const count = m.supports && m.supports[kind] ? m.supports[kind] : 0;
+        const sent = m.mySupports && m.mySupports.includes(kind);
+        b.textContent = label + (count ? ' (' + count + ')' : '') + (sent ? ' ✓' : '');
+        b.disabled = !!sent;
+        b.addEventListener('click', async () => {
+          try {
+            await sendMoodSupport(m.id, kind);
+            m.supports[kind] = (m.supports[kind] || 0) + 1;
+            m.mySupports = (m.mySupports || []).concat(kind);
+            save(); renderApp();
+            announce('Soutien envoyé : « ' + label + ' ».');
+          } catch (e2) {
+            if (e2 && e2.status === 409) { announce('Tu as déjà envoyé ce soutien.'); renderApp(); return; }
+            announce(e2 && e2.message ? e2.message : 'Le soutien n\'a pas pu partir. Réessaie dans un moment.');
+          }
+        });
+        row.appendChild(b);
+      });
+      li.appendChild(row);
+    } else if (m.remote && m.supports && (m.supports.la || m.supports.crois || m.supports.courage)) {
+      const words = [];
+      if (m.supports.la) words.push('« Je suis là » × ' + m.supports.la);
+      if (m.supports.crois) words.push('« Je te crois » × ' + m.supports.crois);
+      if (m.supports.courage) words.push('« Courage » × ' + m.supports.courage);
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'Soutiens reçus : ' + words.join(', ');
+      li.appendChild(p);
+    }
+    hist.appendChild(li);
+  });
   refresh();
   bindCommon(view);
 }
 
 /* ============ Vue Agenda ============ */
+async function markAgendaDone(ev) {
+  ev.done = true; save(); renderApp();
+  if (ev.remote && isRemoteEnabled()) {
+    try {
+      await apiFetch('/rest/v1/agenda_events?id=eq.' + encodeURIComponent(ev.id), {
+        method: 'PATCH', prefer: 'return=representation', body: { done: true }
+      });
+    } catch (e) {
+      if (e && e.code === 'NETWORK') queueOutbox({ kind: 'agenda_patch', method: 'PATCH', path: '/rest/v1/agenda_events?id=eq.' + encodeURIComponent(ev.id), prefer: 'return=representation', body: { done: true } });
+    }
+  }
+}
+async function deleteAgendaEvent(ev) {
+  S.agenda = S.agenda.filter((x) => x.id !== ev.id); save(); renderApp();
+  if (ev.remote && isRemoteEnabled()) {
+    try {
+      await apiFetch('/rest/v1/agenda_events?id=eq.' + encodeURIComponent(ev.id), { method: 'DELETE' });
+    } catch (e) {
+      if (e && e.code === 'NETWORK') queueOutbox({ kind: 'agenda_delete', method: 'DELETE', path: '/rest/v1/agenda_events?id=eq.' + encodeURIComponent(ev.id) });
+    }
+  }
+}
 function viewAgenda(view) {
   const upcoming = S.agenda.filter((e) => !e.done).sort((a, b) => a.ts - b.ts);
   const past = S.agenda.filter((e) => e.done).sort((a, b) => b.ts - a.ts).slice(0, 10);
+  const agendaBinomes = S.binomes.filter((b) => b.remote);
   view.innerHTML =
-    '<h1>Agenda</h1><p class="screen-sub">Tes rendez-vous et les choses importantes, avec ce qu\'il faut préparer. Sur cette version, l\'agenda reste sur ce téléphone.</p>' +
+    '<h1>Agenda</h1><p class="screen-sub">Tes rendez-vous et les choses importantes, avec ce qu\'il faut préparer.' +
+    (isRemoteEnabled() && agendaBinomes.length
+      ? ' Cet agenda est partagé avec ton binôme : vous voyez les mêmes rendez-vous.'
+      : isRemoteEnabled()
+        ? ' Crée un binôme dans l\'onglet Binôme pour partager cet agenda ; en attendant, il reste sur ce téléphone.'
+        : ' Sur cette version, l\'agenda reste sur ce téléphone.') + '</p>' +
     '<p class="notice">Les rappels s\'affichent dans l\'application ouverte. Sur iPhone, ils sonnent quand l\'application est ouverte ; autorise les notifications pour être prévenu·e aussi en arrière-plan quand c\'est possible.</p>' +
     '<div class="card"><h2>Ajouter un rendez-vous</h2>' +
     '<label class="field"><span>Quoi ?</span><input type="text" id="ag-title" placeholder="Ex. : rendez-vous chez le médecin"></label>' +
     '<label class="field"><span>Quand ?</span><input type="datetime-local" id="ag-when"></label>' +
     '<label class="field"><span>À préparer / apporter</span><input type="text" id="ag-prepare" placeholder="Ex. : carte vitale, mutuelle"></label>' +
+    (isRemoteEnabled() && agendaBinomes.length > 1
+      ? '<label class="field"><span>Partager avec quel binôme ?</span><select id="ag-binome">' +
+        agendaBinomes.map((b) => '<option value="' + esc(b.id) + '">' + esc(b.prenom) + '</option>').join('') + '</select></label>'
+      : '') +
     '<p id="ag-error" class="error" role="alert" hidden></p>' +
     '<button type="button" class="btn btn-primary btn-big" id="ag-add">Ajouter</button></div>' +
     '<div class="card"><h2>À venir</h2><ul class="list" id="ag-list"></ul></div>' +
@@ -811,11 +1796,13 @@ function viewAgenda(view) {
   upcoming.forEach((ev) => {
     const li = document.createElement('li');
     li.innerHTML = '<strong>' + esc(ev.title) + '</strong><br>' + esc(fmtDateTime(ev.ts)) + ' — ' + esc(countdownText(ev.ts)) +
+      (ev.remote && agendaBinomes.length > 1 ? '<br><span class="muted">Binôme : ' + esc(binomeName(ev.binome_id)) + '</span>' : '') +
+      (ev._pending ? '<br><span class="muted">(en attente d\'envoi)</span>' : '') +
       (ev.prepare ? '<br>À préparer / apporter : ' + esc(ev.prepare) : '');
     const row = document.createElement('div'); row.className = 'row';
-    [['J\'ai compris', () => { ev.done = true; }], ['Je pars maintenant', () => { ev.done = true; }],
+    [['J\'ai compris', () => { markAgendaDone(ev); }], ['Je pars maintenant', () => { markAgendaDone(ev); }],
      ['Rappelle-moi dans 10 minutes', () => { snoozed['agenda:' + ev.id] = Date.now() + 10 * 60000; ev._shown = false; announce('D\'accord, rappel dans 10 minutes.'); }],
-     ['Supprimer', () => { S.agenda = S.agenda.filter((x) => x.id !== ev.id); }]].forEach(([label, fn]) => {
+     ['Supprimer', () => { deleteAgendaEvent(ev); }]].forEach(([label, fn]) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'btn btn-ghost btn-small'; b.textContent = label;
       b.addEventListener('click', () => { fn(); save(); renderApp(); });
@@ -833,7 +1820,39 @@ function viewAgenda(view) {
     const when = $('#ag-when', view).value;
     const err = $('#ag-error', view);
     if (!title || !when) { err.textContent = 'Indique le rendez-vous et sa date/heure.'; err.hidden = false; return; }
-    S.agenda.push({ id: uid(), title, ts: new Date(when).getTime(), prepare: $('#ag-prepare', view).value.trim(), done: false });
+    err.hidden = true;
+    const ts = new Date(when).getTime();
+    const prepare = $('#ag-prepare', view).value.trim();
+    const binomeSel = $('#ag-binome', view);
+    const target = isRemoteEnabled()
+      ? (binomeSel ? S.binomes.find((b) => b.id === binomeSel.value) : agendaBinomes[0])
+      : null;
+    if (isRemoteEnabled() && target) {
+      const body = { binome_id: target.id, created_by: currentUserId(), title, ts: new Date(ts).toISOString(), prepare };
+      try {
+        const rows = await apiFetch('/rest/v1/agenda_events', { method: 'POST', prefer: 'return=representation', body });
+        S.agenda.push(Array.isArray(rows) && rows[0] ? agendaToLocal(rows[0]) : { id: uid(), title, ts, prepare, done: false, remote: true, binome_id: target.id });
+        save();
+        await askNotifications();
+        announce('Rendez-vous ajouté et partagé avec ' + target.prenom + ' : ' + title);
+        renderApp();
+        return;
+      } catch (e2) {
+        if (e2 && e2.code === 'NETWORK') {
+          const local = { id: uid(), title, ts, prepare, done: false, _pending: true };
+          S.agenda.push(local);
+          queueOutbox({ kind: 'agenda', localId: local.id, method: 'POST', path: '/rest/v1/agenda_events', prefer: 'return=representation', body });
+          save();
+          announce('Pas de connexion : le rendez-vous est gardé sur ce téléphone et partira dès que le réseau reviendra.');
+          renderApp();
+          return;
+        }
+        err.textContent = e2 && e2.message ? e2.message : 'Le rendez-vous n\'a pas pu être ajouté. Réessaie dans un moment.';
+        err.hidden = false;
+        return;
+      }
+    }
+    S.agenda.push({ id: uid(), title, ts, prepare, done: false });
     save();
     await askNotifications();
     announce('Rendez-vous ajouté : ' + title);
@@ -863,7 +1882,28 @@ function viewMeds(view) {
     li.innerHTML = '<strong>' + esc(med.name) + '</strong>' + (med.dose ? ' — ' + esc(med.dose) : '') + '<br>Heures : ' + esc(med.times.join(', ')) + (med.note ? '<br>' + esc(med.note) : '');
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'btn btn-ghost btn-small'; b.textContent = 'Supprimer';
-    b.addEventListener('click', () => { S.meds = S.meds.filter((x) => x.id !== med.id); save(); renderApp(); });
+    b.addEventListener('click', async () => {
+      S.meds = S.meds.filter((x) => x.id !== med.id); save(); renderApp();
+      if (med.remote && isRemoteEnabled() && loadSession()) {
+        try { await apiFetch('/rest/v1/meds?id=eq.' + encodeURIComponent(med.id), { method: 'DELETE' }); }
+        catch (e) { if (e && e.code === 'NETWORK') queueOutbox({ kind: 'med_delete', method: 'DELETE', path: '/rest/v1/meds?id=eq.' + encodeURIComponent(med.id) }); }
+      }
+    });
+    if (isRemoteEnabled() && loadSession()) {
+      const lbl = document.createElement('label'); lbl.className = 'check';
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!med.alert_aidant;
+      cb.addEventListener('change', async () => {
+        med.alert_aidant = cb.checked; save();
+        announce(cb.checked ? 'Alerte douce activée : ton aidant pourra voir si une prise est oubliée.' : 'Alerte douce désactivée pour ce traitement.');
+        if (med.remote) {
+          try { await apiFetch('/rest/v1/meds?id=eq.' + encodeURIComponent(med.id), { method: 'PATCH', prefer: 'return=representation', body: { alert_aidant: cb.checked, binome_id: (pickBinomeForMood() || {}).id || med.binome_id || null } }); }
+          catch (e) { if (e && e.code === 'NETWORK') queueOutbox({ kind: 'med_patch', method: 'PATCH', path: '/rest/v1/meds?id=eq.' + encodeURIComponent(med.id), prefer: 'return=representation', body: { alert_aidant: cb.checked } }); }
+        }
+      });
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(' Prévenir doucement mon aidant si j\'oublie une prise'));
+      li.appendChild(document.createElement('br')); li.appendChild(lbl);
+    }
     li.appendChild(document.createElement('br')); li.appendChild(b);
     list.appendChild(li);
   });
@@ -882,11 +1922,29 @@ function viewMeds(view) {
     });
     const err = $('#med-error', view);
     if (!name || !times.length) { err.textContent = 'Indique le nom et au moins une heure au format 08:00.'; err.hidden = false; return; }
-    S.meds.push({ id: uid(), name, dose: $('#med-dose', view).value.trim(), times, note: $('#med-note', view).value.trim() });
+    const newMed = { id: uid(), name, dose: $('#med-dose', view).value.trim(), times, note: $('#med-note', view).value.trim(), alert_aidant: false };
+    S.meds.push(newMed);
     save();
     await askNotifications();
     announce('Traitement ajouté : ' + name);
     renderApp();
+    if (isRemoteEnabled() && loadSession()) {
+      try {
+        const created = await pushMedRemote(newMed);
+        if (created) {
+          const oldId = newMed.id;
+          Object.assign(newMed, created);
+          S.medDoses.forEach((d) => { if (d.medId === oldId) d.medId = newMed.id; });
+          save(); renderApp();
+        }
+      } catch (e) {
+        if (e && e.code === 'NETWORK') {
+          newMed._pending = true; save();
+          queueOutbox({ kind: 'med', localId: newMed.id, method: 'POST', path: '/rest/v1/meds', prefer: 'return=representation', body: { owner_id: currentUserId(), binome_id: (pickBinomeForMood() || {}).id || null, name: newMed.name, dose: newMed.dose, times: newMed.times, note: newMed.note, alert_aidant: false } });
+          announce('Traitement gardé sur ce téléphone : il partira dès que le réseau reviendra.');
+        }
+      }
+    }
   });
   bindCommon(view);
 }
@@ -894,26 +1952,122 @@ function viewMeds(view) {
 /* ============ Vue Binôme ============ */
 function viewBinome(view) {
   const roleLabel = S.activeProfile === 'aidant' ? 'aidant' : 'personne aidée';
+  const remote = isRemoteEnabled();
   view.innerHTML =
     '<h1>Mon binôme</h1><p class="screen-sub">Une personne aidée, un aidant : vous avancez ensemble. Tu es ici en profil ' + esc(roleLabel) + '.</p>' +
-    '<p class="notice">Sur cette version PWA, les binômes restent sur ce téléphone : l\'ajout se fait à la main, et rien n\'est partagé à distance pour l\'instant.</p>' +
-    '<div class="card"><h2>Ajouter un binôme</h2>' +
-    '<label class="field"><span>Prénom de l\'autre personne</span><input type="text" id="bi-prenom"></label>' +
-    '<label class="field"><span>Son rôle pour toi</span><select id="bi-role"><option value="aidant">Mon aidant</option><option value="aide">La personne que j\'aide</option></select></label>' +
-    '<button type="button" class="btn btn-primary btn-big" id="bi-add">Ajouter ce binôme</button></div>' +
+    (remote
+      ? '<p class="notice">Ton compte est relié au serveur Kintsugi : invite ton proche avec un code, ou rejoins son binôme avec le code qu\'il t\'a donné. Vous partagerez ensuite humeur, agenda et demandes d\'aide.</p>' +
+        '<div class="card"><h2>Inviter un proche</h2>' +
+        '<label class="field"><span>Le rôle que tu proposes à ton proche</span><select id="inv-role"><option value="aidant">Mon aidant</option><option value="aide">La personne que j\'aide</option></select></label>' +
+        '<label class="field"><span>Un petit mot (facultatif)</span><input type="text" id="inv-message" placeholder="Ex. : pour avancer ensemble, à notre rythme"></label>' +
+        '<button type="button" class="btn btn-primary btn-big" id="inv-create">Créer un code d\'invitation</button>' +
+        '<p id="inv-error" class="error" role="alert" hidden></p><div id="inv-result"></div>' +
+        '<h3>Mes invitations en attente</h3><ul class="list" id="inv-list"><li class="muted">Chargement…</li></ul></div>' +
+        '<div class="card"><h2>J\'ai un code d\'invitation</h2>' +
+        '<label class="field"><span>Le code reçu de ton proche</span><input type="text" id="join-code" placeholder="Ex. : ABCD2345" autocapitalize="characters"></label>' +
+        '<button type="button" class="btn btn-primary btn-big" id="join-lookup">Voir cette invitation</button>' +
+        '<p id="join-error" class="error" role="alert" hidden></p><div id="join-result"></div></div>'
+      : '<p class="notice">Sur cette version PWA, les binômes restent sur ce téléphone : l\'ajout se fait à la main, et rien n\'est partagé à distance pour l\'instant.</p>' +
+        '<div class="card"><h2>Ajouter un binôme</h2>' +
+        '<label class="field"><span>Prénom de l\'autre personne</span><input type="text" id="bi-prenom"></label>' +
+        '<label class="field"><span>Son rôle pour toi</span><select id="bi-role"><option value="aidant">Mon aidant</option><option value="aide">La personne que j\'aide</option></select></label>' +
+        '<button type="button" class="btn btn-primary btn-big" id="bi-add">Ajouter ce binôme</button></div>') +
     '<div id="bi-list"></div>' +
-    '<div class="card"><h2>Mon humeur partagée</h2><p>Ton aidant verra ton humeur quand vous serez connectés. En attendant, elle est notée ici.</p>' +
+    '<div class="card"><h2>Mon humeur partagée</h2><p>' +
+    (remote && S.binomes.some((b) => b.remote)
+      ? 'Ton binôme voit ton humeur dès que tu l\'envoies, et peut te répondre « Je suis là », « Je te crois » ou « Courage ».'
+      : 'Ton aidant verra ton humeur quand vous serez connectés. En attendant, elle est notée ici.') + '</p>' +
     '<button type="button" class="btn btn-primary" data-action="go-mood">Envoyer mon humeur</button></div>';
+  if (remote) {
+    $('#inv-create', view).addEventListener('click', async () => {
+      const err = $('#inv-error', view); err.hidden = true;
+      try {
+        const inv = await createInvitation($('#inv-role', view).value, $('#inv-message', view).value.trim());
+        const pretty = inv.code.slice(0, 4) + ' ' + inv.code.slice(4);
+        $('#inv-result', view).innerHTML =
+          '<p>Ton code d\'invitation (valable 7 jours) :</p>' +
+          '<p class="mood-word"><strong>' + esc(pretty) + '</strong></p>' +
+          '<p class="muted">Donne ce code à ton proche : il crée son compte Kintsugi, puis entre ce code dans « J\'ai un code d\'invitation ».</p>' +
+          '<button type="button" class="btn btn-ghost" id="inv-copy">Copier le code</button>';
+        const copyBtn = $('#inv-copy', view);
+        copyBtn.addEventListener('click', async () => {
+          try { await navigator.clipboard.writeText(inv.code); announce('Code copié : ' + inv.code); }
+          catch (e) { announce('Le code est : ' + inv.code + '. Tu peux le recopier à la main.'); }
+        });
+        announce('Invitation créée. Ton code est ' + inv.code + ', valable 7 jours.');
+        loadMyInvitations(view);
+      } catch (e) {
+        err.textContent = e && e.message ? e.message : 'L\'invitation n\'a pas pu être créée. Réessaie dans un moment.';
+        err.hidden = false;
+      }
+    });
+    loadMyInvitations(view);
+    $('#join-lookup', view).addEventListener('click', async () => {
+      const err = $('#join-error', view); err.hidden = true;
+      const code = $('#join-code', view).value;
+      if (!normalizeInvitationCode(code)) { err.textContent = 'Entre le code que ton proche t\'a donné.'; err.hidden = false; return; }
+      try {
+        const inv = await getInvitation(code);
+        if (!inv) {
+          err.textContent = 'Ce code ne correspond à aucune invitation valide : il est peut-être expiré ou déjà utilisé. Vérifie-le avec ton proche.';
+          err.hidden = false; return;
+        }
+        const roleTxt = inv.invited_role === 'aidant' ? 'son aidant' : 'la personne aidée';
+        $('#join-result', view).innerHTML =
+          '<p><strong>' + esc(inv.inviter_name || 'Ton proche') + '</strong> t\'invite à devenir ' + esc(roleTxt) + ' dans son binôme.</p>' +
+          (inv.message ? '<p>« ' + esc(inv.message) + ' »</p>' : '') +
+          '<p class="muted">Invitation valable jusqu\'au ' + esc(fmtDateTime(new Date(inv.expires_at).getTime())) + '.</p>' +
+          '<button type="button" class="btn btn-primary btn-big" id="join-accept">Accepter et rejoindre le binôme</button>';
+        $('#join-accept', view).addEventListener('click', async () => {
+          try {
+            await acceptInvitation(code);
+            await syncAll();
+            announce('Bienvenue dans le binôme de ' + (inv.inviter_name || 'ton proche') + '. Vous partagez maintenant humeur, agenda et demandes d\'aide.');
+            renderApp();
+          } catch (e) {
+            err.textContent = e && e.message ? e.message : 'L\'invitation n\'a pas pu être acceptée. Réessaie dans un moment.';
+            err.hidden = false;
+          }
+        });
+      } catch (e) {
+        err.textContent = e && e.message ? e.message : 'Cette invitation n\'a pas pu être lue. Réessaie dans un moment.';
+        err.hidden = false;
+      }
+    });
+  }
   const box = $('#bi-list', view);
   if (!S.binomes.length) {
-    box.innerHTML = '<div class="card"><p class="muted">Aucun binôme pour l\'instant. Ajoute la personne qui t\'accompagne, ou celle que tu accompagnes.</p></div>';
+    box.innerHTML = '<div class="card"><p class="muted">Aucun binôme pour l\'instant. ' +
+      (remote ? 'Crée un code d\'invitation ci-dessus, ou entre celui de ton proche.' : 'Ajoute la personne qui t\'accompagne, ou celle que tu accompagnes.') + '</p></div>';
   }
   S.binomes.forEach((bi) => {
     const card = document.createElement('div');
     card.className = 'card';
     const energyLabels = ['😞', '😐', '🙂', '😊', '🤩'];
+    const partnerMoods = bi.remote ? S.moods.filter((m) => m.remote && m.binome_id === bi.id && m.author_id !== currentUserId()) : [];
+    const lastPartnerMood = partnerMoods.length ? partnerMoods[partnerMoods.length - 1] : null;
     card.innerHTML =
       '<h2>' + esc(bi.prenom) + ' <span class="muted">(' + (bi.role === 'aidant' ? 'mon aidant' : 'personne que j\'aide') + ')</span></h2>' +
+      (bi.paused ? '<p class="notice">Ce binôme est en pause : prenez le temps qu\'il faut, vous pourrez reprendre quand vous le souhaitez.</p>' : '') +
+      (lastPartnerMood
+        ? '<h3>Dernière humeur de ' + esc(bi.prenom) + '</h3><p>' + MOOD_STEPS[lastPartnerMood.level - 1].e + ' <strong>' + esc(MOOD_STEPS[lastPartnerMood.level - 1].w) + '</strong> (' + lastPartnerMood.level + '/10) · ' + esc(fmtDateTime(lastPartnerMood.ts)) + '</p>' +
+          '<button type="button" class="btn btn-primary btn-small" data-action="go-mood">Voir l\'historique et soutenir</button>'
+        : '') +
+      (bi.remote && bi.myRole === 'aidant' && S.partnerFiche && S.partnerFiche.prenom === bi.prenom
+        ? '<h3>Fiche incident de ' + esc(bi.prenom) + ' (parties partagées)</h3>' +
+          (Object.keys(S.partnerFiche.sections).length
+            ? FICHE_SECTIONS.filter(([k]) => S.partnerFiche.sections[k]).map(([k, label]) => '<p><strong>' + esc(label) + ' :</strong><br>' + esc(S.partnerFiche.sections[k]) + '</p>').join('')
+            : '<p class="muted">' + esc(bi.prenom) + ' n\'a pas encore partagé de partie de sa fiche.</p>')
+        : '') +
+      (bi.remote && bi.myRole === 'aidant' && (S.partnerMeds || []).filter((m) => m.binome_id === bi.id).length
+        ? '<h3>Traitements de ' + esc(bi.prenom) + ' (alerte douce)</h3>' +
+          S.partnerMeds.filter((m) => m.binome_id === bi.id).map((m) => {
+            const doneSlots = m.today.filter((d) => d.status === 'pris').map((d) => d.slot);
+            const missing = m.times.filter((t) => !doneSlots.includes(t));
+            return '<p><strong>' + esc(m.name) + '</strong>' + (m.dose ? ' — ' + esc(m.dose) : '') + ' · heures : ' + esc(m.times.join(', ')) +
+              (missing.length ? '<br>⏳ Pas encore noté aujourd\'hui : ' + esc(missing.join(', ')) : '<br>✅ Toutes les prises du jour sont notées.') + '</p>';
+          }).join('')
+        : '') +
       '<h3>Notre contrat</h3>' +
       '<label class="field"><span>Ce qu\'on se promet (fréquence, horaires, mot de pause…)</span><textarea rows="3" data-contract>' + esc(bi.contract || '') + '</textarea></label>' +
       '<button type="button" class="btn btn-ghost btn-small" data-save-contract>Enregistrer le contrat</button>' +
@@ -921,6 +2075,7 @@ function viewBinome(view) {
       '<div class="energy" role="group" aria-label="Niveau d\'énergie de 1 à 5">' +
       energyLabels.map((e, i) => '<button type="button" data-energy="' + (i + 1) + '" aria-pressed="' + (bi.energy === i + 1) + '" aria-label="Énergie ' + (i + 1) + ' sur 5">' + e + '</button>').join('') +
       '</div>' +
+      (bi.remote ? '<div class="row"><button type="button" class="btn btn-ghost btn-small" data-pause>' + (bi.paused ? 'Reprendre le binôme' : 'Mettre le binôme en pause') + '</button></div>' : '') +
       '<h3>Demandes d\'aide</h3><ul class="list" data-helps></ul>' +
       '<label class="field"><span>Je demande…</span><input type="text" data-help-input placeholder="Ex. : m\'accompagner à un rendez-vous"></label>' +
       '<div class="row"><button type="button" class="btn btn-primary btn-small" data-help-add>Envoyer la demande</button>' +
@@ -933,37 +2088,140 @@ function viewBinome(view) {
       if (!h.done) {
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'btn btn-ghost btn-small'; b.textContent = 'Marquer comme fait';
-        b.addEventListener('click', () => { h.done = true; save(); renderApp(); });
+        b.addEventListener('click', async () => {
+          h.done = true; save(); renderApp();
+          if (h.remote && isRemoteEnabled()) {
+            try {
+              await apiFetch('/rest/v1/help_requests?id=eq.' + encodeURIComponent(h.id), {
+                method: 'PATCH', prefer: 'return=representation', body: { resolved_at: new Date().toISOString() }
+              });
+            } catch (e) {
+              if (e && e.code === 'NETWORK') queueOutbox({ kind: 'help_patch', method: 'PATCH', path: '/rest/v1/help_requests?id=eq.' + encodeURIComponent(h.id), prefer: 'return=representation', body: { resolved_at: new Date().toISOString() } });
+            }
+          }
+        });
         li.appendChild(document.createElement('br')); li.appendChild(b);
       }
       helps.appendChild(li);
     });
-    $('[data-save-contract]', card).addEventListener('click', () => {
+    $('[data-save-contract]', card).addEventListener('click', async () => {
       bi.contract = $('[data-contract]', card).value.trim(); save();
+      if (bi.remote && isRemoteEnabled()) {
+        try {
+          await patchBinome(bi.id, { contract: { texte: bi.contract } });
+          announce('Contrat enregistré et partagé avec ' + bi.prenom + '.');
+        } catch (e) {
+          announce(e && e.message ? e.message : 'Le contrat est gardé sur ce téléphone, mais n\'a pas pu partir. Réessaie dans un moment.');
+        }
+        return;
+      }
       announce('Contrat enregistré.');
     });
-    $$('[data-energy]', card).forEach((b) => b.addEventListener('click', () => {
+    $$('[data-energy]', card).forEach((b) => b.addEventListener('click', async () => {
       bi.energy = Number(b.dataset.energy); save(); renderApp();
+      if (bi.remote && isRemoteEnabled()) {
+        try { await patchBinome(bi.id, { energy: bi.energy }); }
+        catch (e) { announce(e && e.message ? e.message : 'L\'énergie est gardée ici, mais n\'a pas pu partir.'); }
+      }
     }));
-    $('[data-help-add]', card).addEventListener('click', () => {
+    const pauseBtn = $('[data-pause]', card);
+    if (pauseBtn) pauseBtn.addEventListener('click', async () => {
+      const next = !bi.paused;
+      bi.paused = next; save(); renderApp();
+      try {
+        await patchBinome(bi.id, { paused: next });
+        announce(next ? 'Binôme mis en pause, en douceur.' : 'Binôme repris. Bon retour à vous deux.');
+      } catch (e) {
+        announce(e && e.message ? e.message : 'La pause est notée ici, mais n\'a pas pu partir.');
+      }
+    });
+    $('[data-help-add]', card).addEventListener('click', async () => {
       const input = $('[data-help-input]', card);
       const text = input.value.trim();
       if (!text) return;
+      if (bi.remote && isRemoteEnabled()) {
+        try {
+          const rows = await apiFetch('/rest/v1/help_requests', {
+            method: 'POST', prefer: 'return=representation',
+            body: { binome_id: bi.id, author_id: currentUserId(), message: text }
+          });
+          const row = Array.isArray(rows) && rows[0] ? rows[0] : null;
+          bi.helps.push(row
+            ? { id: row.id, remote: true, text: row.message, ts: new Date(row.created_at).getTime(), done: false, author_id: row.author_id }
+            : { id: uid(), text, ts: Date.now(), done: false });
+          save(); renderApp();
+          announce('Demande envoyée à ' + bi.prenom + '.');
+          return;
+        } catch (e) {
+          if (e && e.code === 'NETWORK') {
+            bi.helps.push({ id: uid(), text, ts: Date.now(), done: false });
+            queueOutbox({ kind: 'help', method: 'POST', path: '/rest/v1/help_requests', prefer: 'return=representation', body: { binome_id: bi.id, author_id: currentUserId(), message: text } });
+            save(); renderApp();
+            announce('Pas de connexion : ta demande est gardée ici et partira dès que le réseau reviendra.');
+            return;
+          }
+          announce(e && e.message ? e.message : 'La demande n\'a pas pu partir. Réessaie dans un moment.');
+          return;
+        }
+      }
       bi.helps.push({ id: uid(), text, ts: Date.now(), done: false });
       save(); renderApp();
     });
-    $('[data-bi-del]', card).addEventListener('click', () => {
+    $('[data-bi-del]', card).addEventListener('click', async () => {
+      if (bi.remote && isRemoteEnabled()) {
+        try {
+          await apiFetch('/rest/v1/binome_members?binome_id=eq.' + encodeURIComponent(bi.id) + '&user_id=eq.' + encodeURIComponent(currentUserId()), { method: 'DELETE' });
+        } catch (e) {
+          announce(e && e.message ? e.message : 'Le binôme n\'a pas pu être retiré côté serveur. Réessaie dans un moment.');
+          return;
+        }
+      }
       S.binomes = S.binomes.filter((x) => x.id !== bi.id); save(); renderApp();
+      announce('Binôme retiré.');
     });
     box.appendChild(card);
   });
-  $('#bi-add', view).addEventListener('click', () => {
-    const prenom = $('#bi-prenom', view).value.trim();
-    if (!prenom) { announce('Indique le prénom de l\'autre personne.'); return; }
-    S.binomes.push({ id: uid(), prenom, role: $('#bi-role', view).value, contract: '', energy: 3, helps: [] });
-    save(); renderApp();
-  });
+  if (!remote) {
+    $('#bi-add', view).addEventListener('click', () => {
+      const prenom = $('#bi-prenom', view).value.trim();
+      if (!prenom) { announce('Indique le prénom de l\'autre personne.'); return; }
+      S.binomes.push({ id: uid(), prenom, role: $('#bi-role', view).value, contract: '', energy: 3, helps: [] });
+      save(); renderApp();
+    });
+  }
   bindCommon(view);
+}
+async function loadMyInvitations(view) {
+  const list = $('#inv-list', view);
+  if (!list) return;
+  try {
+    const rows = await apiFetch('/rest/v1/invitations?inviter_id=eq.' + encodeURIComponent(currentUserId()) + '&accepted_at=is.null&revoked=eq.false&order=created_at.desc');
+    const pending = (Array.isArray(rows) ? rows : []).filter((r) => new Date(r.expires_at).getTime() > Date.now());
+    list.innerHTML = pending.length ? '' : '<li class="muted">Aucune invitation en attente.</li>';
+    pending.forEach((inv) => {
+      const li = document.createElement('li');
+      li.innerHTML = '<strong>' + esc(inv.code.slice(0, 4) + ' ' + inv.code.slice(4)) + '</strong> — pour ' +
+        (inv.invited_role === 'aidant' ? 'mon aidant' : 'la personne que j\'aide') +
+        ' <span class="muted">· valable jusqu\'au ' + esc(fmtDateTime(new Date(inv.expires_at).getTime())) + '</span>';
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn btn-ghost btn-small'; b.textContent = 'Révoquer';
+      b.addEventListener('click', async () => {
+        try {
+          await apiFetch('/rest/v1/invitations?id=eq.' + encodeURIComponent(inv.id), {
+            method: 'PATCH', prefer: 'return=representation', body: { revoked: true }
+          });
+          announce('Invitation révoquée : ce code ne fonctionnera plus.');
+          loadMyInvitations(view);
+        } catch (e) {
+          announce(e && e.message ? e.message : 'La révocation n\'a pas pu aboutir. Réessaie dans un moment.');
+        }
+      });
+      li.appendChild(document.createElement('br')); li.appendChild(b);
+      list.appendChild(li);
+    });
+  } catch (e) {
+    list.innerHTML = '<li class="muted">Les invitations en attente n\'ont pas pu être chargées pour l\'instant.</li>';
+  }
 }
 
 /* ============ Vue Communauté ============ */
@@ -975,7 +2233,9 @@ const CIRCLES = [
 function viewCommunaute(view) {
   view.innerHTML =
     '<h1>Communauté</h1><p class="screen-sub">Des cercles par vécu partagé, et un fil doux où l\'on se soutient par des mots, pas par des likes.</p>' +
-    '<p class="notice">Sur cette version PWA, la communauté reste sur ce téléphone : tes mots et tes cercles ne partent pas sur un serveur pour l\'instant.</p>' +
+    (isRemoteEnabled() && loadSession()
+      ? '<p class="notice">La communauté est partagée entre les téléphones : les mots que tu déposes ici seront lus par les autres membres connectés. Reste douce et bienveillante, comme toujours.</p>'
+      : '<p class="notice">Sur cette version PWA, la communauté reste sur ce téléphone : tes mots et tes cercles ne partent pas sur un serveur pour l\'instant.</p>') +
     '<div class="card"><h2>Les cercles</h2><ul class="list" id="circles"></ul></div>' +
     '<div class="card"><h2>Le fil doux</h2>' +
     '<label class="field"><span>Déposer un mot</span><textarea id="fil-text" rows="3" placeholder="Un mot pour la communauté…"></textarea></label>' +
@@ -989,9 +2249,18 @@ function viewCommunaute(view) {
     const b = document.createElement('button');
     b.type = 'button'; b.className = 'btn btn-ghost btn-small';
     b.textContent = joined ? 'Quitter le cercle' : 'Rejoindre le cercle';
-    b.addEventListener('click', () => {
+    b.addEventListener('click', async () => {
       S.circlesJoined = joined ? S.circlesJoined.filter((c) => c !== name) : S.circlesJoined.concat(name);
       save(); renderApp();
+      const cid = S.circleIds && S.circleIds[name];
+      if (cid && isRemoteEnabled() && loadSession()) {
+        try {
+          if (joined) await apiFetch('/rest/v1/circle_members?circle_id=eq.' + encodeURIComponent(cid) + '&user_id=eq.' + encodeURIComponent(currentUserId()), { method: 'DELETE' });
+          else await apiFetch('/rest/v1/circle_members', { method: 'POST', prefer: 'return=representation', body: { circle_id: cid, user_id: currentUserId() } });
+        } catch (e) {
+          if (e && e.code === 'NETWORK') queueOutbox({ kind: 'circle', method: joined ? 'DELETE' : 'POST', path: joined ? '/rest/v1/circle_members?circle_id=eq.' + encodeURIComponent(cid) + '&user_id=eq.' + encodeURIComponent(currentUserId()) : '/rest/v1/circle_members', prefer: 'return=representation', body: joined ? undefined : { circle_id: cid, user_id: currentUserId() } });
+        }
+      }
     });
     li.appendChild(document.createElement('br')); li.appendChild(b);
     circles.appendChild(li);
@@ -1001,23 +2270,51 @@ function viewCommunaute(view) {
   fil.innerHTML = posts.length ? '' : '<li class="muted">Aucun mot déposé pour l\'instant. Le premier peut être le tien.</li>';
   posts.forEach((post) => {
     const li = document.createElement('li');
-    li.innerHTML = '<p>' + esc(post.text) + '</p><p class="muted">' + esc(fmtDateTime(post.ts)) + '</p>';
+    li.innerHTML = '<p>' + esc(post.text) + '</p><p class="muted">' + (post.authorName ? esc(post.authorName) + ' · ' : '') + esc(fmtDateTime(post.ts)) + '</p>';
     const row = document.createElement('div'); row.className = 'row';
     [['la', 'Je suis là'], ['crois', 'Je te crois'], ['courage', 'Courage']].forEach(([key, label]) => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'btn btn-ghost btn-small';
-      b.textContent = label + (post.supports[key] ? ' (' + post.supports[key] + ')' : '');
-      b.addEventListener('click', () => { post.supports[key]++; save(); renderApp(); });
+      const mine = post.mySupports && post.mySupports.includes(key);
+      b.textContent = label + (post.supports[key] ? ' (' + post.supports[key] + ')' : '') + (mine ? ' ✓' : '');
+      b.setAttribute('aria-pressed', mine ? 'true' : 'false');
+      b.addEventListener('click', async () => {
+        if (post.remote && isRemoteEnabled() && loadSession()) {
+          try {
+            if (mine) {
+              await apiFetch('/rest/v1/post_supports?post_id=eq.' + encodeURIComponent(post.id) + '&author_id=eq.' + encodeURIComponent(currentUserId()) + '&kind=eq.' + key, { method: 'DELETE' });
+              post.supports[key] = Math.max(0, post.supports[key] - 1);
+              post.mySupports = post.mySupports.filter((k) => k !== key);
+            } else {
+              await apiFetch('/rest/v1/post_supports', { method: 'POST', prefer: 'return=representation', body: { post_id: post.id, author_id: currentUserId(), kind: key } });
+              post.supports[key]++; post.mySupports = (post.mySupports || []).concat(key);
+            }
+            save(); renderApp();
+          } catch (e) { announce(e && e.message ? e.message : 'Le soutien n\'a pas pu partir. Réessaie dans un moment.'); }
+        } else { post.supports[key]++; save(); renderApp(); }
+      });
       row.appendChild(b);
     });
     li.appendChild(row);
     fil.appendChild(li);
   });
-  $('#fil-add', view).addEventListener('click', () => {
+  $('#fil-add', view).addEventListener('click', async () => {
     const text = $('#fil-text', view).value.trim();
     if (!text) return;
-    S.filDoux.push({ id: uid(), text, ts: Date.now(), supports: { la: 0, crois: 0, courage: 0 } });
+    const post = { id: uid(), text, ts: Date.now(), supports: { la: 0, crois: 0, courage: 0 }, mySupports: [], authorName: (S.profile && S.profile.display_name) || '' };
+    S.filDoux.push(post);
     save(); renderApp();
+    if (isRemoteEnabled() && loadSession()) {
+      try {
+        const rows = await apiFetch('/rest/v1/posts', { method: 'POST', prefer: 'return=representation', body: { author_id: currentUserId(), body: text } });
+        if (Array.isArray(rows) && rows[0]) { post.id = rows[0].id; post.remote = true; post.author_id = currentUserId(); save(); renderApp(); }
+      } catch (e) {
+        if (e && e.code === 'NETWORK') {
+          queueOutbox({ kind: 'post', localId: post.id, method: 'POST', path: '/rest/v1/posts', prefer: 'return=representation', body: { author_id: currentUserId(), body: text } });
+          announce('Ton mot est gardé sur ce téléphone : il partira dès que le réseau reviendra.');
+        } else announce(e && e.message ? e.message : 'Ton mot n\'a pas pu partir. Réessaie dans un moment.');
+      }
+    }
   });
   bindCommon(view);
 }
@@ -1034,7 +2331,10 @@ function viewPlus(view) {
     '<li><button type="button" class="btn btn-ghost btn-big" data-action="go-settings">⚙ Paramètres</button></li>' +
     '<li><button type="button" class="btn btn-jd btn-big" data-action="go-jd">Jour difficile</button></li>' +
     '</ul></div>' +
-    '<p class="notice">Version PWA de Kintsugi : elle s\'installe sur l\'écran d\'accueil (Android et iPhone) et tes données restent sur ce téléphone, sans synchronisation entre téléphones pour l\'instant.</p>';
+    '<p class="notice">Version PWA de Kintsugi : elle s\'installe sur l\'écran d\'accueil (Android et iPhone). ' +
+    (isRemoteEnabled()
+      ? 'Ton compte, ton binôme, ton humeur, ton agenda partagé, tes traitements, ta fiche incident et la communauté sont synchronisés entre téléphones.'
+      : 'Tes données restent sur ce téléphone, sans synchronisation entre téléphones pour l\'instant.') + '</p>';
   bindCommon(view);
 }
 function viewHow(view) {
@@ -1053,7 +2353,8 @@ function viewFiche(view) {
   const f = S.fiche;
   view.innerHTML =
     backBtn('Plus') +
-    '<h1>Ma fiche incident</h1><p class="screen-sub">Tout ce qui est important à savoir sur toi en cas de problème. Tout est facultatif, tout reste sur ce téléphone.</p>' +
+    '<h1>Ma fiche incident</h1><p class="screen-sub">Tout ce qui est important à savoir sur toi en cas de problème. Tout est facultatif.' +
+    (isRemoteEnabled() && loadSession() ? ' Ta fiche est sauvegardée sur ton compte Kintsugi ; tu choisis ci-dessous les parties que ton aidant peut voir.' : ' Tout reste sur ce téléphone.') + '</p>' +
     '<div class="card">' +
     '<label class="field"><span>Qui je suis</span><textarea id="fi-qui" rows="2">' + esc(f.qui) + '</textarea></label>' +
     '<label class="field"><span>Allergies (et quoi faire)</span><textarea id="fi-allergies" rows="2">' + esc(f.allergies) + '</textarea></label>' +
@@ -1062,6 +2363,10 @@ function viewFiche(view) {
     '<label class="field"><span>À éviter</span><textarea id="fi-eviter" rows="2">' + esc(f.eviter) + '</textarea></label>' +
     '<label class="field"><span>Personnes à prévenir (prénom et numéro)</span><textarea id="fi-personnes" rows="2">' + esc(f.personnes) + '</textarea></label>' +
     (f.updatedAt ? '<p class="muted">Dernière mise à jour : ' + esc(fmtDateTime(f.updatedAt)) + '</p>' : '') +
+    (isRemoteEnabled() && loadSession()
+      ? '<h2>Ce que mon aidant peut voir</h2><p class="muted">Coche les parties de ta fiche que ton aidant pourra consulter. Le reste reste pour toi seule.</p>' +
+        FICHE_SECTIONS.map(([k, label]) => '<label class="check"><input type="checkbox" data-fi-share="' + k + '"' + ((S.ficheShared || []).includes(k) ? ' checked' : '') + '><span>' + esc(label) + '</span></label>').join('')
+      : '') +
     '<button type="button" class="btn btn-primary btn-big" id="fi-save">Enregistrer ma fiche</button>' +
     '<button type="button" class="btn btn-ghost btn-big" id="fi-show">Montrer aux secours</button>' +
     '</div>' +
@@ -1070,14 +2375,24 @@ function viewFiche(view) {
     '<a class="btn btn-urgent" href="tel:15">📞 15 — SAMU</a>' +
     '<a class="btn btn-urgent" href="tel:112">📞 112 — urgences européennes</a>' +
     '</div></div>';
-  $('#fi-save', view).addEventListener('click', () => {
+  $('#fi-save', view).addEventListener('click', async () => {
     S.fiche = {
       qui: $('#fi-qui', view).value.trim(), allergies: $('#fi-allergies', view).value.trim(),
       sante: $('#fi-sante', view).value.trim(), aide: $('#fi-aide', view).value.trim(),
       eviter: $('#fi-eviter', view).value.trim(), personnes: $('#fi-personnes', view).value.trim(),
       updatedAt: Date.now()
     };
+    S.ficheShared = Array.from(view.querySelectorAll('[data-fi-share]:checked')).map((c) => c.dataset.fiShare);
     save(); announce('Fiche incident enregistrée.'); renderApp();
+    if (isRemoteEnabled() && loadSession()) {
+      try { await pushFicheRemote(); }
+      catch (e) {
+        if (e && e.code === 'NETWORK') {
+          queueOutbox({ kind: 'fiche', method: 'POST', path: '/rest/v1/incident_cards', prefer: 'resolution=merge-duplicates,return=representation', body: { user_id: currentUserId(), sections: { qui: S.fiche.qui, allergies: S.fiche.allergies, sante: S.fiche.sante, aide: S.fiche.aide, eviter: S.fiche.eviter, personnes: S.fiche.personnes }, shared_sections: S.ficheShared, updated_at: new Date().toISOString() } });
+          announce('Fiche gardée sur ce téléphone : elle partira dès que le réseau reviendra.');
+        }
+      }
+    }
   });
   $('#fi-show', view).addEventListener('click', () => openView(viewFicheSecours));
   bindCommon(view);
@@ -1201,6 +2516,13 @@ function viewSettings(view) {
     (roles.aide ? '<button type="button" class="btn ' + (S.activeProfile === 'aide' ? 'btn-primary' : 'btn-ghost') + '" id="prof-aide">Utiliser mon profil aidé</button>' : '<button type="button" class="btn btn-ghost" id="prof-add-aide">Chercher aussi un aidant</button>') +
     (roles.aidant ? '<button type="button" class="btn ' + (S.activeProfile === 'aidant' ? 'btn-primary' : 'btn-ghost') + '" id="prof-aidant">Utiliser mon profil aidant</button>' : '<button type="button" class="btn btn-ghost" id="prof-add-aidant">Devenir aussi aidant·e</button>') +
     '</div><p class="muted">Le changement s\'applique immédiatement et est mémorisé.</p></div>' +
+    '<div class="card settings-group"><h2>Mon profil</h2>' +
+    '<label class="field"><span>Mon prénom (visible par mon binôme)</span><input type="text" id="prof-name" value="' + esc(S.profile.display_name || '') + '"></label>' +
+    '<fieldset class="roles"><legend>Mes troubles / situations (au choix, sans diagnostic)</legend><div id="prof-disorders"></div></fieldset>' +
+    '<label class="field"><span>Profil aidé : ce qui m\'aide, mes besoins</span><textarea id="prof-aide-notes" rows="2">' + esc((S.profile.aide_profile && S.profile.aide_profile.besoins) || '') + '</textarea></label>' +
+    '<label class="field"><span>Profil aidant : mes disponibilités, mes limites</span><textarea id="prof-aidant-notes" rows="2">' + esc((S.profile.aidant_profile && S.profile.aidant_profile.disponibilites) || '') + '</textarea></label>' +
+    '<button type="button" class="btn btn-primary" id="prof-save">Enregistrer mon profil</button>' +
+    '<p id="prof-msg" class="info" role="status"></p></div>' +
     '<div class="card settings-group"><h2>Apparence</h2>' +
     '<p>Thème</p>' + segControl('set-theme', [['clair', 'Clair (blanc)'], ['fonce', 'Foncé'], ['auto', 'Automatique']], S.settings.theme) +
     '</div>' +
@@ -1210,6 +2532,9 @@ function viewSettings(view) {
     '<div class="card settings-group"><h2>Sécurité</h2><div id="security-zone"></div></div>' +
     '<div class="card settings-group"><h2>Compte</h2>' +
     '<p>Connecté·e avec : <strong>' + esc(S.account ? S.account.id : '') + '</strong></p>' +
+    '<p class="muted">' + (isRemoteEnabled()
+      ? 'Serveur Kintsugi branché : ton binôme, ton humeur et ton agenda partagé sont synchronisés entre téléphones.'
+      : 'Mode local : le serveur Kintsugi n\'est pas encore branché, tout reste sur ce téléphone.') + '</p>' +
     '<label class="field"><span>Changer mon mot de passe</span><input type="password" id="acc-newpw" autocomplete="new-password" placeholder="Nouveau mot de passe (8 caractères minimum)"></label>' +
     '<button type="button" class="btn btn-ghost" id="acc-pw-save">Changer le mot de passe</button>' +
     '<p id="acc-msg" class="info" role="status"></p>' +
@@ -1218,8 +2543,42 @@ function viewSettings(view) {
   // Profils
   const pa = $('#prof-aide', view); if (pa) pa.addEventListener('click', () => { S.activeProfile = 'aide'; save(); renderApp(); });
   const pd = $('#prof-aidant', view); if (pd) pd.addEventListener('click', () => { S.activeProfile = 'aidant'; save(); renderApp(); });
-  const paa = $('#prof-add-aide', view); if (paa) paa.addEventListener('click', () => { S.account.roles.aide = true; S.activeProfile = 'aide'; save(); renderApp(); });
-  const pad = $('#prof-add-aidant', view); if (pad) pad.addEventListener('click', () => { S.account.roles.aidant = true; S.activeProfile = 'aidant'; save(); renderApp(); });
+  const paa = $('#prof-add-aide', view); if (paa) paa.addEventListener('click', async () => {
+    S.account.roles.aide = true; S.activeProfile = 'aide'; save(); renderApp();
+    if (isRemoteEnabled()) { try { applyProfileToState(await ensureMyProfile({ is_aide: true })); renderApp(); } catch (e) { announce(e.message); } }
+  });
+  const pad = $('#prof-add-aidant', view); if (pad) pad.addEventListener('click', async () => {
+    S.account.roles.aidant = true; S.activeProfile = 'aidant'; save(); renderApp();
+    if (isRemoteEnabled()) { try { applyProfileToState(await ensureMyProfile({ is_aidant: true })); renderApp(); } catch (e) { announce(e.message); } }
+  });
+  renderDisorderChoices($('#prof-disorders', view), S.profile.disorders);
+  $('#prof-save', view).addEventListener('click', async () => {
+    const msg = $('#prof-msg', view);
+    S.profile = {
+      display_name: $('#prof-name', view).value.trim(),
+      disorders: selectedDisorders($('#prof-disorders', view)),
+      aide_profile: { besoins: $('#prof-aide-notes', view).value.trim() },
+      aidant_profile: { disponibilites: $('#prof-aidant-notes', view).value.trim() }
+    };
+    save();
+    if (isRemoteEnabled()) {
+      try {
+        const profile = await ensureMyProfile({
+          display_name: S.profile.display_name,
+          is_aide: S.account.roles.aide, is_aidant: S.account.roles.aidant,
+          disorders: S.profile.disorders,
+          aide_profile: S.profile.aide_profile, aidant_profile: S.profile.aidant_profile
+        });
+        applyProfileToState(profile);
+        await syncBinomes();
+        msg.textContent = 'Profil enregistré et partagé avec ton binôme.';
+      } catch (e) {
+        msg.textContent = e && e.message ? e.message : 'Le profil est gardé sur ce téléphone, mais n\'a pas pu partir. Réessaie dans un moment.';
+      }
+      return;
+    }
+    msg.textContent = 'Profil enregistré sur ce téléphone.';
+  });
   // Thème
   $$('#set-theme .chip', view).forEach((b) => b.addEventListener('click', () => {
     let t = b.dataset.val;
@@ -1234,6 +2593,16 @@ function viewSettings(view) {
     const pw = $('#acc-newpw', view).value;
     const msg = $('#acc-msg', view);
     if (pw.length < 8) { msg.textContent = 'Le mot de passe doit faire au moins 8 caractères.'; return; }
+    if (isRemoteEnabled()) {
+      try {
+        await supabaseUpdatePassword(pw);
+        msg.textContent = 'Mot de passe changé. Il servira à ta prochaine connexion complète.';
+        $('#acc-newpw', view).value = '';
+      } catch (e) {
+        msg.textContent = e && e.message ? e.message : 'Le mot de passe n\'a pas pu être changé. Réessaie dans un moment.';
+      }
+      return;
+    }
     S.account.salt = randomSalt();
     S.account.hash = await hashSecret(pw, S.account.salt);
     save();
@@ -1330,8 +2699,13 @@ function renderTotp(zone) {
       '<p id="totp-msg" class="info" role="status"></p>';
     $('#totp-off', zone).addEventListener('click', async () => {
       const msg = $('#totp-msg', zone);
-      const h = await hashSecret($('#totp-off-pw', zone).value, S.account.salt);
-      if (h !== S.account.hash) { msg.textContent = 'Mot de passe incorrect.'; return; }
+      if (isRemoteEnabled()) {
+        try { await supabaseSignIn(S.account.id, $('#totp-off-pw', zone).value); }
+        catch (e) { msg.textContent = 'Mot de passe incorrect.'; return; }
+      } else {
+        const h = await hashSecret($('#totp-off-pw', zone).value, S.account.salt);
+        if (h !== S.account.hash) { msg.textContent = 'Mot de passe incorrect.'; return; }
+      }
       if (!(await verifyTotp(S.security.totp.secret, $('#totp-off-code', zone).value))) { msg.textContent = 'Code invalide.'; return; }
       S.security.totp = null; save();
       announce('Authentification à deux facteurs désactivée.');
@@ -1452,6 +2826,11 @@ function renderJourDifficile(view) {
     try { localStorage.setItem(key, JSON.stringify(notes)); } catch (e) { /* rien */ }
     announce('Note gardée. Elle t\'attend ici quand tu reviendras.');
     $('#jd-note', view).value = '';
+    if (isRemoteEnabled() && loadSession()) {
+      pushRepriseNote(note).catch((e) => {
+        if (e && e.code === 'NETWORK') queueOutbox({ kind: 'note', method: 'POST', path: '/rest/v1/reprise_notes', prefer: 'return=representation', body: { user_id: currentUserId(), body: note } });
+      });
+    }
   });
 }
 
@@ -1474,6 +2853,45 @@ function bindCommon(view) {
 }
 
 /* ============ Initialisation ============ */
+function parseRecoveryHash() {
+  // Lien « mot de passe oublié » : Supabase renvoie les jetons dans le fragment d'URL.
+  if (!location.hash || location.hash.indexOf('access_token=') === -1) return false;
+  const params = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const access = params.get('access_token');
+  if (!access) return false;
+  saveSession({
+    access_token: access,
+    refresh_token: params.get('refresh_token'),
+    expires_at: Number(params.get('expires_at')) || (Math.floor(Date.now() / 1000) + Number(params.get('expires_in') || 3600)),
+    user: null
+  });
+  try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* rien */ }
+  return true;
+}
+async function initRemoteSession() {
+  const recovered = parseRecoveryHash();
+  let sess = loadSession();
+  if (!sess) { S.session = false; save(); return; }
+  sess = await ensureFreshSession();
+  if (!sess) { S.session = false; save(); return; }
+  if (!sess.user) {
+    try {
+      const user = await authFetch('/auth/v1/user', { method: 'GET', useSession: true });
+      sess.user = user;
+      saveSession(sess);
+    } catch (e) { S.session = false; save(); return; }
+  }
+  if (!S.account || S.account.uid !== sess.user.id) {
+    S.account = { id: sess.user.email || '', remote: true, uid: sess.user.id, roles: { aide: false, aidant: false } };
+  }
+  S.session = true;
+  save();
+  await syncAll();
+  if (recovered) {
+    announce('Te revoilà. Choisis ton nouveau mot de passe dans Paramètres, section Compte.');
+    setTimeout(() => { if (S.session && !locked) openView(viewSettings); }, 600);
+  }
+}
 function init() {
   hideReminder();
   applySettings();
@@ -1496,10 +2914,33 @@ function init() {
   $('#topbar-jd').addEventListener('click', () => openJourDifficile('app'));
   $('#topbar-settings').addEventListener('click', () => openView(viewSettings));
   $$('#tabbar .tab').forEach((b) => b.addEventListener('click', () => goTab(b.dataset.tab)));
-  // Raccourcis du manifeste (#jour-difficile, #humeur)
-  if (location.hash === '#jour-difficile') openJourDifficile(S.session ? 'app' : 'welcome');
-  else if (S.session) maybeLock();
-  else showScreen('welcome');
-  if (location.hash === '#humeur' && S.session && !locked) openView(viewMood);
+  window.addEventListener('online', () => { flushOutbox().then(() => syncAll()); });
+  const start = () => {
+    // Raccourcis du manifeste (#jour-difficile, #humeur)
+    if (location.hash === '#jour-difficile') openJourDifficile(S.session ? 'app' : 'welcome');
+    else if (S.session) maybeLock();
+    else showScreen('welcome');
+    if (location.hash === '#humeur' && S.session && !locked) openView(viewMood);
+  };
+  if (isRemoteEnabled()) {
+    initRemoteSession().then(start).catch(start);
+  } else {
+    start();
+  }
 }
 document.addEventListener('DOMContentLoaded', init);
+
+/* Export pour les tests automatisés (ignoré dans le navigateur). */
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    isRemoteEnabled, supabaseHeaders, authFetch, apiFetch, refreshSession,
+    ensureFreshSession, loadSession, saveSession, loginIdentifierError,
+    supabaseSignUp, supabaseSignIn, supabaseSignOut, supabaseRecover,
+    sendMoodRemote, sendMoodSupport, getInvitation, acceptInvitation,
+    createInvitation, generateInvitationCode, normalizeInvitationCode,
+    loadOutbox, queueOutbox, flushOutbox, moodToLocal, agendaToLocal,
+    medToLocal, doseDayString, pushMedRemote, pushDoseRemote,
+    pushFicheRemote, syncMeds, syncFiche, syncCommunity, syncRepriseNotes,
+    pushRepriseNote, syncAll
+  };
+}
