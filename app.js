@@ -42,16 +42,271 @@ function countdownText(ts) {
   const d = Math.floor(h / 24);
   return 'dans ' + d + ' jour' + (d > 1 ? 's' : '');
 }
-function speak(text) {
-  try {
-    if (!('speechSynthesis' in window)) { announce("La lecture à voix haute n'est pas disponible sur cet appareil."); return; }
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'fr-FR'; u.rate = 0.95;
-    speechSynthesis.speak(u);
-  } catch (e) { announce("La lecture à voix haute n'a pas pu démarrer."); }
+/* ============ Lecture à voix haute (mode « Tout écouter ») ============
+   Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
+   surlignage du passage en cours. Les boutons Écouter existants passent
+   par le même moteur (speak/stopSpeak gardent leur rôle). */
+const APP_VERSION = 'v8';
+const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
+let ttsQueue = []; // [{text, el}]
+let ttsIndex = 0;
+let ttsState = 'idle'; // idle | playing | paused
+let ttsUnlocked = false;
+let ttsCurrentEl = null;
+let ttsLastScreenSig = '';
+let moodSpeakTimer = null;
+let lastMoodSpoken = null;
+
+function ttsSupported() {
+  return typeof window !== 'undefined' && 'speechSynthesis' in window
+    && typeof SpeechSynthesisUtterance !== 'undefined';
 }
-function stopSpeak() { try { speechSynthesis.cancel(); } catch (e) { /* rien */ } }
+function listenAllOn() { return !!(typeof S !== 'undefined' && S && S.settings && S.settings.listenAll); }
+function speechRate() { return SPEECH_RATES[(S.settings && S.settings.speechRate) || 'normale'] || 0.95; }
+function frenchVoice() {
+  try {
+    const voices = speechSynthesis.getVoices() || [];
+    return voices.find((v) => /^fr([-_]|$)/i.test(v.lang || '')) || null;
+  } catch (e) { return null; }
+}
+function makeUtterance(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'fr-FR'; u.rate = speechRate();
+  const v = frenchVoice(); if (v) u.voice = v;
+  return u;
+}
+function splitSentences(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return [];
+  const parts = t.match(/[^.!?…]+[.!?…]+["»']?\s*|[^.!?…]+$/g) || [t];
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+function cleanSpoken(text) {
+  return String(text || '')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2190}-\u{21FF}]/gu, ' ')
+    .replace(/\s+/g, ' ').trim();
+}
+function clearTtsHighlight() {
+  if (ttsCurrentEl && ttsCurrentEl.classList) ttsCurrentEl.classList.remove('tts-reading');
+  ttsCurrentEl = null;
+}
+function setTtsHighlight(el) {
+  clearTtsHighlight();
+  if (!el || !el.classList) return;
+  ttsCurrentEl = el;
+  el.classList.add('tts-reading');
+  try { el.scrollIntoView({ block: 'nearest', behavior: 'auto' }); } catch (e) { /* rien */ }
+}
+function updateListenBarButtons() {
+  const pauseBtn = document.getElementById('listen-pause');
+  const stopBtn = document.getElementById('listen-stop');
+  if (pauseBtn) {
+    if (ttsState === 'paused') { pauseBtn.textContent = 'Reprendre'; pauseBtn.setAttribute('aria-label', 'Reprendre la lecture'); }
+    else { pauseBtn.textContent = 'Pause'; pauseBtn.setAttribute('aria-label', 'Mettre la lecture en pause'); }
+    pauseBtn.disabled = ttsState === 'idle';
+  }
+  if (stopBtn) stopBtn.disabled = ttsState === 'idle';
+}
+function ttsPlayCurrent() {
+  if (ttsState !== 'playing') return;
+  if (ttsIndex >= ttsQueue.length) { stopReading(); return; }
+  const chunk = ttsQueue[ttsIndex];
+  setTtsHighlight(chunk.el);
+  const u = makeUtterance(chunk.text);
+  u.onend = () => { if (ttsState === 'playing') { ttsIndex += 1; ttsPlayCurrent(); } };
+  u.onerror = () => { if (ttsState === 'playing') { ttsIndex += 1; ttsPlayCurrent(); } };
+  try { speechSynthesis.speak(u); }
+  catch (e) { stopReading(); announce("La lecture à voix haute n'a pas pu démarrer."); }
+}
+function speakChunks(chunks) {
+  if (!ttsSupported()) {
+    announce("La lecture à voix haute n'est pas disponible sur cet appareil. Tu peux utiliser le lecteur d'écran de ton téléphone : VoiceOver sur iPhone, TalkBack sur Android.");
+    return false;
+  }
+  const clean = (chunks || []).filter((c) => c && c.text && c.text.trim());
+  if (!clean.length) return false;
+  try { speechSynthesis.cancel(); } catch (e) { /* rien */ }
+  ttsQueue = clean; ttsIndex = 0; ttsState = 'playing';
+  updateListenBarButtons();
+  ttsPlayCurrent();
+  return true;
+}
+function pauseReading() {
+  if (ttsState !== 'playing') return;
+  ttsState = 'paused';
+  try { speechSynthesis.cancel(); } catch (e) { /* rien */ }
+  updateListenBarButtons();
+  announce('Lecture en pause. Touche Reprendre pour continuer.');
+}
+function resumeReading() {
+  if (ttsState !== 'paused') return;
+  ttsState = 'playing';
+  updateListenBarButtons();
+  ttsPlayCurrent();
+}
+function stopReading() {
+  ttsState = 'idle'; ttsQueue = []; ttsIndex = 0;
+  try { if (ttsSupported()) speechSynthesis.cancel(); } catch (e) { /* rien */ }
+  clearTtsHighlight();
+  updateListenBarButtons();
+}
+function speak(text) { speakChunks(splitSentences(cleanSpoken(text)).map((t) => ({ text: t, el: null }))); }
+function stopSpeak() { stopReading(); }
+/* iOS Safari exige un geste pour démarrer la synthèse : le premier toucher
+   déverrouille la voix, ensuite les lectures automatiques courtes passent. */
+function unlockTts() {
+  if (ttsUnlocked || !ttsSupported()) return;
+  ttsUnlocked = true;
+  try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch (e) { /* rien */ }
+}
+
+/* ---- Extraction des textes lisibles d'un écran, dans l'ordre ---- */
+function elText(el) { return (el && el.textContent ? el.textContent : '').replace(/\s+/g, ' ').trim(); }
+function hasLetterOrDigit(t) { return /[0-9A-Za-zÀ-ÖØ-öø-ÿ]/.test(t); }
+function isReadableVisible(el) {
+  let n = el;
+  while (n && n !== document.body) {
+    if (n.hidden) return false;
+    if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') return false;
+    if (n.classList && n.classList.contains('sr-only')) return false;
+    if (n.id === 'listen-bar' || n.id === 'tabbar' || n.id === 'topbar' || n.id === 'install-bar' || n.id === 'sr-status') return false;
+    n = n.parentElement;
+  }
+  return true;
+}
+function textWithoutInteractive(el) {
+  let out = '';
+  Array.from(el.childNodes || []).forEach((n) => {
+    if (n.nodeType === 3) out += n.textContent + ' ';
+    else if (n.nodeType === 1) {
+      const t = n.tagName.toLowerCase();
+      if (t === 'button' || t === 'a' || t === 'input' || t === 'textarea' || t === 'select' || t === 'script' || t === 'style') return;
+      if (n.getAttribute && n.getAttribute('aria-hidden') === 'true') return;
+      out += textWithoutInteractive(n) + ' ';
+    }
+  });
+  return out.replace(/\s+/g, ' ').trim();
+}
+function fieldTextOf(field) {
+  const label = field.closest ? field.closest('label') : null;
+  let name = field.getAttribute && field.getAttribute('aria-label');
+  if (!name && label) {
+    const span = label.querySelector('span');
+    name = span ? elText(span) : textWithoutInteractive(label);
+  }
+  name = cleanSpoken(name || 'Champ');
+  const type = (field.getAttribute && field.getAttribute('type')) || field.tagName.toLowerCase();
+  if (type === 'checkbox' || type === 'radio') return name + (field.checked ? ' : coché' : ' : non coché');
+  if (type === 'password') return name + ' : mot de passe masqué';
+  if (type === 'range') return name + ' : ' + cleanSpoken(field.getAttribute('aria-valuetext') || field.value || '');
+  const val = (field.value || '').trim();
+  return name + (val ? ' : ' + val : ' : vide');
+}
+function readableTextOf(el) {
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'button') { const t = cleanSpoken(elText(el)); return t ? 'Bouton : ' + t : ''; }
+  if (tag === 'a') { const t = cleanSpoken(elText(el)); return t ? 'Lien : ' + t : ''; }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return fieldTextOf(el);
+  if (tag === 'label') {
+    const field = el.querySelector('input,textarea,select');
+    return field ? fieldTextOf(field) : cleanSpoken(textWithoutInteractive(el));
+  }
+  return cleanSpoken(textWithoutInteractive(el));
+}
+function visibleScreenRoot() {
+  const overlay = document.getElementById('reminder-overlay');
+  if (overlay && !overlay.hidden) return overlay.querySelector('.overlay-card') || overlay;
+  const screens = $$('.screen');
+  for (const s of screens) { if (!s.hidden) return s; }
+  return document.getElementById('app-view');
+}
+function collectReadableChunks(root) {
+  const scope = root || visibleScreenRoot();
+  if (!scope) return [];
+  const candidates = Array.from(scope.querySelectorAll('h1,h2,h3,h4,p,li,button,a,legend,label,input,textarea,select'));
+  const accepted = [];
+  candidates.forEach((el) => {
+    if (!isReadableVisible(el)) return;
+    const tag = el.tagName.toLowerCase();
+    const isField = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (isField && el.closest && el.closest('label')) return; // lu via son étiquette
+    const interactive = tag === 'button' || tag === 'a' || isField;
+    for (const acc of accepted) {
+      if (acc.el.contains(el) && !interactive) return; // doublon dans un texte déjà pris
+    }
+    const text = readableTextOf(el);
+    if (!text || !hasLetterOrDigit(text)) return;
+    accepted.push({ el, interactive, text });
+  });
+  const chunks = [];
+  accepted.forEach(({ el, text }) => {
+    splitSentences(text).forEach((s) => chunks.push({ text: s, el }));
+  });
+  return chunks;
+}
+function readCurrentPage() {
+  const chunks = collectReadableChunks();
+  if (!chunks.length) { announce("Il n'y a rien à lire sur cet écran."); return; }
+  speakChunks(chunks);
+}
+function currentScreenTitle() {
+  const root = visibleScreenRoot();
+  if (!root) return '';
+  const h = root.querySelector('h1') || root.querySelector('h2');
+  return h ? cleanSpoken(elText(h)) : '';
+}
+function screenSignature() {
+  return currentScreenTitle() + '|' + currentTab + '|' + (currentView ? 'detail' : 'tab');
+}
+function announceScreenIfChanged() {
+  if (!listenAllOn()) return;
+  const title = currentScreenTitle();
+  if (!title) return;
+  const sig = screenSignature();
+  if (sig === ttsLastScreenSig) return;
+  ttsLastScreenSig = sig;
+  speakChunks([{ text: 'Écran : ' + title + '.', el: null }]);
+}
+function updateListenBar() {
+  const bar = document.getElementById('listen-bar');
+  if (!bar) return;
+  bar.hidden = !listenAllOn();
+  if (document.body) document.body.classList.toggle('listen-on', listenAllOn());
+  updateListenBarButtons();
+}
+function setupListenMode() {
+  const bar = document.getElementById('listen-bar');
+  if (!bar) return;
+  $('#listen-page').addEventListener('click', () => { unlockTts(); readCurrentPage(); });
+  $('#listen-pause').addEventListener('click', () => { if (ttsState === 'paused') resumeReading(); else pauseReading(); });
+  $('#listen-stop').addEventListener('click', () => { stopReading(); announce('Lecture arrêtée.'); });
+  $('#listen-collapse').addEventListener('click', () => {
+    const collapsed = bar.classList.toggle('collapsed');
+    const b = $('#listen-collapse');
+    b.textContent = collapsed ? '🔊 Écoute' : 'Réduire';
+    b.setAttribute('aria-expanded', String(!collapsed));
+    b.setAttribute('aria-label', collapsed ? "Ouvrir la barre d'écoute" : "Réduire la barre d'écoute");
+  });
+  // Toucher un texte le lit (sans intercepter boutons, liens ni champs).
+  document.addEventListener('click', (e) => {
+    if (!listenAllOn()) return;
+    const t = e.target;
+    if (!t || !t.closest) return;
+    if (t.closest('#listen-bar,button,a,input,textarea,select,label,.tab,[data-action]')) return;
+    const el = t.closest('h1,h2,h3,h4,p,li,legend,.card');
+    if (!el || !isReadableVisible(el)) return;
+    const chunks = (el.classList && el.classList.contains('card'))
+      ? collectReadableChunks(el)
+      : splitSentences(cleanSpoken(textWithoutInteractive(el))).map((s) => ({ text: s, el }));
+    if (chunks.length) { unlockTts(); speakChunks(chunks); }
+  });
+  document.addEventListener('pointerdown', unlockTts);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopReading(); });
+  if (ttsSupported() && speechSynthesis.addEventListener) {
+    try { speechSynthesis.addEventListener('voiceschanged', () => { /* voix françaises chargées */ }); } catch (e) { /* rien */ }
+  }
+  updateListenBar();
+}
 
 /* ============ Stockage local ============ */
 const LS_KEY = 'kintsugi-pwa-v1';
@@ -59,7 +314,7 @@ const defaultState = () => ({
   account: null, // {id, salt, hash, roles:{aide:bool, aidant:bool}, createdAt}
   session: false,
   activeProfile: 'aide',
-  settings: { theme: 'clair', textsize: 'standard' },
+  settings: { theme: 'clair', textsize: 'standard', listenAll: false, speechRate: 'normale' },
   security: {
     lockEnabled: false, pinSalt: null, pinHash: null,
     webauthn: null, // {credId, publicKeyJwk, alg}
@@ -1022,6 +1277,7 @@ let currentView = null; // vue détail éventuelle
 let jdReturnTo = 'welcome';
 let locked = false;
 
+let lastScreenName = '';
 function showScreen(name) {
   ['welcome', 'login', 'lock', 'app', 'jd'].forEach((n) => {
     const el = $('#screen-' + n);
@@ -1030,8 +1286,15 @@ function showScreen(name) {
   const inApp = name === 'app';
   $('#topbar').hidden = !inApp;
   $('#tabbar').hidden = !inApp;
+  if (document.body) document.body.classList.toggle('has-tabbar', inApp);
   updateTopbar();
   window.scrollTo(0, 0);
+  if (name !== lastScreenName) {
+    lastScreenName = name;
+    stopSpeak();
+    ttsLastScreenSig = '';
+    announceScreenIfChanged();
+  }
 }
 function updateTopbar() {
   const p = $('#topbar-profile');
@@ -1042,6 +1305,7 @@ function applySettings() {
   document.documentElement.dataset.textsize = S.settings.textsize;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', S.settings.theme === 'fonce' ? '#2a1622' : '#db2777');
+  updateListenBar();
 }
 function goTab(tab) {
   currentTab = tab; currentView = null;
@@ -1054,13 +1318,19 @@ function goTab(tab) {
 function renderApp() {
   const view = $('#app-view');
   if (!view) return;
-  stopSpeak();
-  if (currentView) { currentView(view); return; }
-  if (currentTab === 'accueil') viewAccueil(view);
+  const beforeSig = screenSignature();
+  if (currentView) currentView(view);
+  else if (currentTab === 'accueil') viewAccueil(view);
   else if (currentTab === 'binome') viewBinome(view);
   else if (currentTab === 'agenda') viewAgenda(view);
   else if (currentTab === 'communaute') viewCommunaute(view);
   else viewPlus(view);
+  // Nouvel écran : on arrête la lecture en cours et on annonce le titre.
+  // Même écran re-rendu (synchronisation) : on ne coupe pas la lecture.
+  if (screenSignature() !== beforeSig) {
+    stopSpeak();
+    announceScreenIfChanged();
+  }
   $('#contenu').focus({ preventScroll: true });
 }
 function openView(fn) { currentView = fn; renderApp(); }
@@ -1665,10 +1935,16 @@ function showReminder(title, text, actions) {
   });
   $('#reminder-overlay').hidden = false;
   announce(title + '. ' + text);
+  if (listenAllOn()) {
+    const chunks = splitSentences(cleanSpoken(title + '. ' + text)).map((s) => ({ text: s, el: $('#reminder-text') }));
+    const labels = actions.map((a) => a.label).concat(['Fermer']);
+    chunks.push({ text: 'Choix : ' + labels.join(', ') + '.', el: box });
+    speakChunks(chunks);
+  }
   const first = box.querySelector('button');
   if (first) first.focus();
 }
-function hideReminder() { $('#reminder-overlay').hidden = true; }
+function hideReminder() { $('#reminder-overlay').hidden = true; stopSpeak(); }
 document.addEventListener('DOMContentLoaded', () => {
   const closeBtn = document.getElementById('reminder-close');
   if (closeBtn) closeBtn.addEventListener('click', hideReminder);
@@ -1860,6 +2136,13 @@ function viewMood(view) {
       : 'Quand ça va bien (6 à 10), le commentaire est facultatif : tu peux envoyer tout de suite.';
     const hasText = ['quoi', 'pourquoi', 'evenement', 'besoin'].some((k) => $('#mood-' + k, view).value.trim()) || quickSel.size > 0;
     $('#mood-send', view).disabled = needs && !hasText;
+    if (listenAllOn() && level !== lastMoodSpoken) {
+      lastMoodSpoken = level;
+      clearTimeout(moodSpeakTimer);
+      moodSpeakTimer = setTimeout(() => {
+        if (listenAllOn()) speak('Humeur : ' + step.w + ', ' + level + ' sur 10.');
+      }, 800);
+    }
   }
   const quickBox = $('#mood-quick', view);
   MOOD_QUICK.forEach((q) => {
@@ -2763,6 +3046,10 @@ function viewSettings(view) {
     '</div>' +
     '<div class="card settings-group"><h2>Accessibilité</h2>' +
     '<p>Taille du texte</p>' + segControl('set-text', [['standard', 'Standard'], ['confort', 'Confort'], ['malvoyance', 'Malvoyance']], S.settings.textsize) +
+    '<label class="switch-row"><span class="switch-text"><strong>Tout écouter</strong><span class="muted">Kintsugi lit les écrans à voix haute. Touchez un texte pour l\'entendre, ou utilisez la barre d\'écoute.</span></span><input type="checkbox" class="switch" id="set-listen-all"' + (S.settings.listenAll ? ' checked' : '') + '></label>' +
+    '<p>Vitesse de lecture</p>' + segControl('set-rate', [['lente', 'Lente'], ['normale', 'Normale'], ['rapide', 'Rapide']], S.settings.speechRate || 'normale') +
+    '<button type="button" class="btn btn-ghost" id="set-voice-test">🔊 Essayer la voix</button>' +
+    (ttsSupported() ? '' : '<p class="notice">La lecture à voix haute n\'est pas disponible sur cet appareil. Tu peux utiliser le lecteur d\'écran de ton téléphone : VoiceOver sur iPhone, TalkBack sur Android.</p>') +
     '<p class="muted">Les boutons Écouter, les étiquettes pour lecteurs d\'écran et les informations jamais par la couleur seule sont toujours actifs.</p></div>' +
     '<div class="card settings-group"><h2>Sécurité</h2><div id="security-zone"></div></div>' +
     '<div class="card settings-group"><h2>Notifications</h2><div id="notif-zone"></div></div>' +
@@ -2775,7 +3062,8 @@ function viewSettings(view) {
     '<button type="button" class="btn btn-ghost" id="acc-pw-save">Changer le mot de passe</button>' +
     '<p id="acc-msg" class="info" role="status"></p>' +
     '<button type="button" class="btn btn-primary btn-big" id="acc-logout">Me déconnecter</button>' +
-    '<p class="muted">Tu restes connecté·e entre les ouvertures, sauf si tu te déconnectes ou désinstalles l\'application.</p></div>';
+    '<p class="muted">Tu restes connecté·e entre les ouvertures, sauf si tu te déconnectes ou désinstalles l\'application.</p>' +
+    '<p class="muted">Kintsugi ' + APP_VERSION + '</p></div>';
   // Profils
   const pa = $('#prof-aide', view); if (pa) pa.addEventListener('click', () => { S.activeProfile = 'aide'; save(); renderApp(); });
   const pd = $('#prof-aidant', view); if (pd) pd.addEventListener('click', () => { S.activeProfile = 'aidant'; save(); renderApp(); });
@@ -2824,6 +3112,25 @@ function viewSettings(view) {
   $$('#set-text .chip', view).forEach((b) => b.addEventListener('click', () => {
     S.settings.textsize = b.dataset.val; save(); applySettings(); renderApp();
   }));
+  // Tout écouter
+  $('#set-listen-all', view).addEventListener('change', (e) => {
+    S.settings.listenAll = e.target.checked; save(); applySettings();
+    if (S.settings.listenAll) {
+      unlockTts();
+      speak('Mode Tout écouter activé. Touche un texte pour l\'entendre, ou le bouton Écouter cette page dans la barre d\'écoute.');
+    } else {
+      stopReading();
+      announce('Mode Tout écouter désactivé.');
+    }
+  });
+  $$('#set-rate .chip', view).forEach((b) => b.addEventListener('click', () => {
+    S.settings.speechRate = b.dataset.val; save(); renderApp();
+    if (listenAllOn()) speak('Vitesse de lecture : ' + b.textContent + '.');
+  }));
+  $('#set-voice-test', view).addEventListener('click', () => {
+    unlockTts();
+    speak('Bonjour, je suis la voix de Kintsugi. Je peux te lire tous les écrans, à ton rythme.');
+  });
   // Compte
   $('#acc-pw-save', view).addEventListener('click', async () => {
     const pw = $('#acc-newpw', view).value;
@@ -3131,6 +3438,7 @@ async function initRemoteSession() {
 }
 function init() {
   hideReminder();
+  setupListenMode();
   applySettings();
   registerSW();
   setupInstall();
@@ -3189,6 +3497,10 @@ if (typeof module !== 'undefined' && module.exports) {
     urlBase64ToUint8Array, arrayBufferToBase64Url, pushSupported,
     pushNeedsInstall, enablePush, disablePush, refreshPushState,
     savePushSubscription, pushSubscriptionBody, getCurrentPushSubscription,
-    notifTargetFromUrl, PUSH_TYPES
+    notifTargetFromUrl, PUSH_TYPES,
+    APP_VERSION, splitSentences, collectReadableChunks, speakChunks,
+    pauseReading, resumeReading, stopReading, readCurrentPage,
+    viewSettings, viewAccueil, viewFicheDetail, viewMood, goTab, openView,
+    getState: () => S
   };
 }
