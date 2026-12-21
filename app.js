@@ -1475,6 +1475,7 @@ function bindCommon(view) {
 
 /* ============ Initialisation ============ */
 function init() {
+  hideReminder();
   applySettings();
   registerSW();
   setupInstall();
