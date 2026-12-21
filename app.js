@@ -46,7 +46,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v8';
+const APP_VERSION = 'v9';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -63,15 +63,46 @@ function ttsSupported() {
 }
 function listenAllOn() { return !!(typeof S !== 'undefined' && S && S.settings && S.settings.listenAll); }
 function speechRate() { return SPEECH_RATES[(S.settings && S.settings.speechRate) || 'normale'] || 0.95; }
-function frenchVoice() {
+function frenchVoices() {
   try {
     const voices = speechSynthesis.getVoices() || [];
-    return voices.find((v) => /^fr([-_]|$)/i.test(v.lang || '')) || null;
-  } catch (e) { return null; }
+    return voices.filter((v) => /^fr([-_]|$)/i.test(v.lang || ''));
+  } catch (e) { return []; }
+}
+function voiceScore(v) {
+  const n = String(v.name || '').toLowerCase();
+  let s = 0;
+  if (/fr[-_]fr/i.test(v.lang || '')) s += 4;
+  if (/enhanced|premium|am[ée]lior|neural|natural|wavenet|studio/.test(n)) s += 10;
+  if (/am[ée]lie|thomas|audrey|virginie|marie|daniel|h[ée]l[èe]ne|julie|paul/.test(n)) s += 5;
+  if (/compact|low|robot|eloquence/.test(n)) s -= 8;
+  if (v.default) s += 1;
+  return s;
+}
+function frenchVoice() {
+  const list = frenchVoices();
+  if (!list.length) return null;
+  const wanted = S && S.settings && S.settings.voiceName;
+  if (wanted) {
+    const chosen = list.find((v) => v.name === wanted);
+    if (chosen) return chosen;
+  }
+  return list.slice().sort((a, b) => voiceScore(b) - voiceScore(a))[0];
+}
+function voicePickerHtml() {
+  const list = frenchVoices().slice().sort((a, b) => voiceScore(b) - voiceScore(a));
+  if (!list.length) return '';
+  const current = frenchVoice();
+  const opts = list.map((v) => {
+    const quality = voiceScore(v) >= 10 ? ' (améliorée)' : '';
+    const sel = current && v.name === current.name ? ' selected' : '';
+    return '<option value="' + esc(v.name) + '"' + sel + '>' + esc(v.name) + quality + '</option>';
+  }).join('');
+  return '<label class="field"><span>Voix de lecture</span><select id="set-voice">' + opts + '</select></label>';
 }
 function makeUtterance(text) {
   const u = new SpeechSynthesisUtterance(text);
-  u.lang = 'fr-FR'; u.rate = speechRate();
+  u.lang = 'fr-FR'; u.rate = speechRate(); u.pitch = 1.0;
   const v = frenchVoice(); if (v) u.voice = v;
   return u;
 }
@@ -79,11 +110,27 @@ function splitSentences(text) {
   const t = String(text || '').replace(/\s+/g, ' ').trim();
   if (!t) return [];
   const parts = t.match(/[^.!?…]+[.!?…]+["»']?\s*|[^.!?…]+$/g) || [t];
-  return parts.map((p) => p.trim()).filter(Boolean);
+  const out = [];
+  parts.map((p) => p.trim()).filter(Boolean).forEach((sentence) => {
+    if (sentence.length <= 90) { out.push(sentence); return; }
+    /* Longues phrases : groupes de souffle aux virgules, pour une voix plus naturelle. */
+    const groups = sentence.split(/(?<=[,;:])\s+/);
+    let buf = '';
+    groups.forEach((g) => {
+      if ((buf + ' ' + g).trim().length > 90 && buf) { out.push(buf.trim()); buf = g; }
+      else buf = (buf + ' ' + g).trim();
+    });
+    if (buf) out.push(buf.trim());
+  });
+  return out;
 }
 function cleanSpoken(text) {
   return String(text || '')
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2190}-\u{21FF}]/gu, ' ')
+    .replace(/(\d)\s*\/\s*(\d)/g, '$1 sur $2')
+    .replace(/%/g, ' pour cent')
+    .replace(/&/g, ' et ')
+    .replace(/…/g, '.')
     .replace(/\s+/g, ' ').trim();
 }
 function clearTtsHighlight() {
@@ -113,8 +160,14 @@ function ttsPlayCurrent() {
   const chunk = ttsQueue[ttsIndex];
   setTtsHighlight(chunk.el);
   const u = makeUtterance(chunk.text);
-  u.onend = () => { if (ttsState === 'playing') { ttsIndex += 1; ttsPlayCurrent(); } };
-  u.onerror = () => { if (ttsState === 'playing') { ttsIndex += 1; ttsPlayCurrent(); } };
+  const next = () => {
+    if (ttsState !== 'playing') return;
+    ttsIndex += 1;
+    /* Petite respiration entre les phrases, pour une voix moins robotisée. */
+    setTimeout(() => { if (ttsState === 'playing') ttsPlayCurrent(); }, 180);
+  };
+  u.onend = next;
+  u.onerror = next;
   try { speechSynthesis.speak(u); }
   catch (e) { stopReading(); announce("La lecture à voix haute n'a pas pu démarrer."); }
 }
@@ -303,7 +356,7 @@ function setupListenMode() {
   document.addEventListener('pointerdown', unlockTts);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stopReading(); });
   if (ttsSupported() && speechSynthesis.addEventListener) {
-    try { speechSynthesis.addEventListener('voiceschanged', () => { /* voix françaises chargées */ }); } catch (e) { /* rien */ }
+    try { speechSynthesis.addEventListener('voiceschanged', () => { if (typeof currentView !== 'undefined' && currentView === viewSettings) renderApp(); }); } catch (e) { /* rien */ }
   }
   updateListenBar();
 }
@@ -3048,7 +3101,9 @@ function viewSettings(view) {
     '<p>Taille du texte</p>' + segControl('set-text', [['standard', 'Standard'], ['confort', 'Confort'], ['malvoyance', 'Malvoyance']], S.settings.textsize) +
     '<label class="switch-row"><span class="switch-text"><strong>Tout écouter</strong><span class="muted">Kintsugi lit les écrans à voix haute. Touchez un texte pour l\'entendre, ou utilisez la barre d\'écoute.</span></span><input type="checkbox" class="switch" id="set-listen-all"' + (S.settings.listenAll ? ' checked' : '') + '></label>' +
     '<p>Vitesse de lecture</p>' + segControl('set-rate', [['lente', 'Lente'], ['normale', 'Normale'], ['rapide', 'Rapide']], S.settings.speechRate || 'normale') +
+    voicePickerHtml() +
     '<button type="button" class="btn btn-ghost" id="set-voice-test">🔊 Essayer la voix</button>' +
+    '<p class="muted">Pour une voix plus naturelle sur iPhone : Réglages du téléphone &gt; Accessibilité &gt; Contenu énoncé &gt; Voix &gt; Français, puis télécharge une voix « améliorée ». Elle apparaîtra ensuite dans la liste ci-dessus. Sur Android : Réglages &gt; Accessibilité &gt; Synthèse vocale, puis installe les voix françaises de haute qualité.</p>' +
     (ttsSupported() ? '' : '<p class="notice">La lecture à voix haute n\'est pas disponible sur cet appareil. Tu peux utiliser le lecteur d\'écran de ton téléphone : VoiceOver sur iPhone, TalkBack sur Android.</p>') +
     '<p class="muted">Les boutons Écouter, les étiquettes pour lecteurs d\'écran et les informations jamais par la couleur seule sont toujours actifs.</p></div>' +
     '<div class="card settings-group"><h2>Sécurité</h2><div id="security-zone"></div></div>' +
@@ -3127,6 +3182,12 @@ function viewSettings(view) {
     S.settings.speechRate = b.dataset.val; save(); renderApp();
     if (listenAllOn()) speak('Vitesse de lecture : ' + b.textContent + '.');
   }));
+  const voiceSel = $('#set-voice', view);
+  if (voiceSel) voiceSel.addEventListener('change', (e) => {
+    S.settings.voiceName = e.target.value; save();
+    unlockTts();
+    speak('Bonjour, je suis la voix de Kintsugi. Je peux te lire tous les écrans, à ton rythme.');
+  });
   $('#set-voice-test', view).addEventListener('click', () => {
     unlockTts();
     speak('Bonjour, je suis la voix de Kintsugi. Je peux te lire tous les écrans, à ton rythme.');
