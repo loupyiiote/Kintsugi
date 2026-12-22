@@ -39,6 +39,51 @@ html[data-theme="dark"] {
   --error: #fca5a5;
   --focus: #93c5fd;
 }
+/* Thème Noël (au choix, jamais par défaut) : crème neige, sapin, cranberry doux, doré */
+html[data-theme="noel"] {
+  --bg: #fffaf0;
+  --surface: #ffffff;
+  --surface-soft: #eef6ec;
+  --text: #1c2a1e;
+  --muted: #3f4a3a;
+  --border: #d8e2cf;
+  --accent: #166534;
+  --accent-dark: #14532d;
+  --on-accent: #ffffff;
+  --jd-bg: #a11c2e;
+  --jd-text: #ffffff;
+  --ok: #166534;
+  --warn-bg: #fffbeb;
+  --warn-border: #b45309;
+  --error: #b91c1c;
+  --focus: #b45309;
+}
+html[data-theme="noel"] .welcome-name { color: var(--accent-dark); }
+html[data-theme="noel"] .welcome-name::after { content: " ★"; color: #b45309; }
+/* Flocons très légers sur l'accueil (purement décoratif, pseudo-élément) */
+html[data-theme="noel"] .welcome { position: relative; }
+html[data-theme="noel"] .welcome::before {
+  content: "❄    ❄       ❄  ❄     ❄";
+  position: absolute; top: 0.2rem; left: 0; right: 0;
+  color: #9db8a4; opacity: 0.55; font-size: 1.1rem; letter-spacing: 0.6rem;
+  pointer-events: none; white-space: nowrap; overflow: hidden;
+  animation: noel-neige 7s ease-in-out infinite alternate;
+}
+@keyframes noel-neige { from { transform: translateY(0); } to { transform: translateY(10px); } }
+/* Guirlande de points colorés sous la barre du haut */
+html[data-theme="noel"] .topbar {
+  border-bottom: 3px solid transparent;
+  background-image:
+    radial-gradient(circle at 6px 50%, #c0392b 3px, transparent 4px),
+    radial-gradient(circle at 26px 50%, #d4a017 3px, transparent 4px),
+    radial-gradient(circle at 46px 50%, #166534 3px, transparent 4px);
+  background-repeat: repeat-x;
+  background-size: 60px 8px;
+  background-position: 0 100%;
+  background-color: var(--bg);
+}
+/* Navigation basse assortie : liseré doré en haut */
+html[data-theme="noel"] .tabbar { border-top: 2px solid #d4a017; }
 html[data-textsize="confort"] { --font-scale: 1.25; }
 html[data-textsize="malvoyance"] { --font-scale: 1.5; }
 
