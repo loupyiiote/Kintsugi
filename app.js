@@ -367,7 +367,7 @@ const defaultState = () => ({
   account: null, // {id, salt, hash, roles:{aide:bool, aidant:bool}, createdAt}
   session: false,
   activeProfile: 'aide',
-  settings: { theme: 'clair', textsize: 'standard', listenAll: false, speechRate: 'normale' },
+  settings: { theme: 'noel', themeChosen: false, textsize: 'standard', listenAll: false, speechRate: 'normale' },
   security: {
     lockEnabled: false, pinSalt: null, pinHash: null,
     webauthn: null, // {credId, publicKeyJwk, alg}
@@ -404,6 +404,12 @@ function loadState() {
     if (!raw) return defaultState();
     const parsed = JSON.parse(raw);
     const d = defaultState();
+    /* Thème Noël par défaut (demande de Ginette, 2026-12-22) : tant qu'aucun
+       thème n'a été explicitement choisi dans les Paramètres, on applique Noël.
+       Un choix explicite (themeChosen) n'est jamais écrasé. */
+    if (!parsed.settings || !parsed.settings.themeChosen) {
+      parsed.settings = Object.assign({}, parsed.settings, { theme: 'noel' });
+    }
     return Object.assign(d, parsed, {
       settings: Object.assign(d.settings, parsed.settings || {}),
       security: Object.assign(d.security, parsed.security || {}),
@@ -3164,7 +3170,7 @@ function viewSettings(view) {
   $$('#set-theme .chip', view).forEach((b) => b.addEventListener('click', () => {
     let t = b.dataset.val;
     if (t === 'auto') t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'fonce' : 'clair';
-    S.settings.theme = t; save(); applySettings(); renderApp();
+    S.settings.theme = t; S.settings.themeChosen = true; save(); applySettings(); renderApp();
   }));
   $$('#set-text .chip', view).forEach((b) => b.addEventListener('click', () => {
     S.settings.textsize = b.dataset.val; save(); applySettings(); renderApp();
