@@ -46,7 +46,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v10';
+const APP_VERSION = 'v11';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -1366,6 +1366,8 @@ function applySettings() {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content',
     S.settings.theme === 'fonce' ? '#2a1622' : S.settings.theme === 'noel' ? '#14532d' : '#db2777');
+  const wt = document.getElementById('welcome-title');
+  if (wt) wt.textContent = S.settings.theme === 'noel' ? 'Joyeux Noël !' : 'Bonjour, bienvenue';
   updateListenBar();
 }
 function goTab(tab) {
