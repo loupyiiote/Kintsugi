@@ -46,7 +46,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v9';
+const APP_VERSION = 'v10';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -1354,10 +1354,12 @@ function updateTopbar() {
   if (p && S.account) p.textContent = S.activeProfile === 'aidant' ? 'Profil aidant' : 'Profil aidé';
 }
 function applySettings() {
-  document.documentElement.dataset.theme = S.settings.theme === 'fonce' ? 'dark' : 'light';
+  document.documentElement.dataset.theme =
+    S.settings.theme === 'fonce' ? 'dark' : S.settings.theme === 'noel' ? 'noel' : 'light';
   document.documentElement.dataset.textsize = S.settings.textsize;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', S.settings.theme === 'fonce' ? '#2a1622' : '#db2777');
+  if (meta) meta.setAttribute('content',
+    S.settings.theme === 'fonce' ? '#2a1622' : S.settings.theme === 'noel' ? '#14532d' : '#db2777');
   updateListenBar();
 }
 function goTab(tab) {
@@ -3095,7 +3097,7 @@ function viewSettings(view) {
     '<button type="button" class="btn btn-primary" id="prof-save">Enregistrer mon profil</button>' +
     '<p id="prof-msg" class="info" role="status"></p></div>' +
     '<div class="card settings-group"><h2>Apparence</h2>' +
-    '<p>Thème</p>' + segControl('set-theme', [['clair', 'Clair (blanc)'], ['fonce', 'Foncé'], ['auto', 'Automatique']], S.settings.theme) +
+    '<p>Thème</p>' + segControl('set-theme', [['clair', 'Clair (blanc)'], ['fonce', 'Foncé'], ['auto', 'Automatique'], ['noel', 'Noël 🎄']], S.settings.theme) +
     '</div>' +
     '<div class="card settings-group"><h2>Accessibilité</h2>' +
     '<p>Taille du texte</p>' + segControl('set-text', [['standard', 'Standard'], ['confort', 'Confort'], ['malvoyance', 'Malvoyance']], S.settings.textsize) +
