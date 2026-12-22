@@ -32,6 +32,19 @@ function fmtDateTime(ts) {
 function fmtTime(ts) {
   return new Date(ts).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 }
+/* « il y a 5 minutes », « hier », sinon la date — pour les forums. */
+function fmtRelative(ts) {
+  const diff = Date.now() - ts;
+  if (diff < 60000) return "à l'instant";
+  const min = Math.floor(diff / 60000);
+  if (min < 60) return 'il y a ' + min + ' minute' + (min > 1 ? 's' : '');
+  const h = Math.floor(min / 60);
+  if (h < 24) return 'il y a ' + h + ' heure' + (h > 1 ? 's' : '');
+  const d = Math.floor(h / 24);
+  if (d === 1) return 'hier';
+  if (d < 7) return 'il y a ' + d + ' jours';
+  return fmtDateTime(ts);
+}
 function countdownText(ts) {
   const diff = ts - Date.now();
   if (diff <= 0) return "c'est maintenant";
@@ -46,7 +59,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v11';
+const APP_VERSION = 'v12';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -374,7 +387,7 @@ const defaultState = () => ({
     totp: null // {secret, recovery:[hashes]}
   },
   // Notifications push sur ce téléphone : interrupteur principal + par type.
-  pushPrefs: { enabled: false, humeur: true, soutiens: true, aide: true, agenda: true, traitements: true, fil: true },
+  pushPrefs: { enabled: false, humeur: true, soutiens: true, aide: true, agenda: true, traitements: true, fil: true, forum: true },
   moods: [], // {id, level, fields:{quoi,pourquoi,evenement,besoin}, quick, ts}
   agenda: [], // {id, title, ts, prepare, done, remindAt}
   meds: [], // {id, name, dose, times:['08:00'], note}
@@ -1777,7 +1790,8 @@ const PUSH_TYPES = [
   ['aide', 'Demandes d\'aide', 'Quand ton binôme envoie une demande d\'aide'],
   ['agenda', 'Agenda partagé', 'Quand ton binôme ajoute ou modifie un rendez-vous'],
   ['traitements', 'Traitements', 'Alerte douce si ton binôme indique un traitement non pris (si tu es son aidant et qu\'il l\'a choisi)'],
-  ['fil', 'Fil doux', 'Quand quelqu\'un soutient ton mot dans le fil doux']
+  ['fil', 'Fil doux', 'Quand quelqu\'un soutient ton mot dans le fil doux'],
+  ['forum', 'Réponses du forum', 'Quand quelqu\'un répond dans une discussion de cercle à laquelle tu participes']
 ];
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
@@ -2813,11 +2827,11 @@ const CIRCLES = [
 ];
 function viewCommunaute(view) {
   view.innerHTML =
-    '<h1>Communauté</h1><p class="screen-sub">Des cercles par vécu partagé, et un fil doux où l\'on se soutient par des mots, pas par des likes.</p>' +
+    '<h1>Communauté</h1><p class="screen-sub">Des cercles par vécu partagé, chacun avec son forum de discussion, et un fil doux où l\'on se soutient par des mots, pas par des likes.</p>' +
     (isRemoteEnabled() && loadSession()
-      ? '<p class="notice">La communauté est partagée entre les téléphones : les mots que tu déposes ici seront lus par les autres membres connectés. Reste douce et bienveillante, comme toujours.</p>'
-      : '<p class="notice">Sur cette version PWA, la communauté reste sur ce téléphone : tes mots et tes cercles ne partent pas sur un serveur pour l\'instant.</p>') +
-    '<div class="card"><h2>Les cercles</h2><ul class="list" id="circles"></ul></div>' +
+      ? '<p class="notice">La communauté est partagée entre les téléphones : les mots que tu déposes ici seront lus par les autres membres connectés. Dans chaque cercle, le forum n\'est visible que par ses membres. Reste douce et bienveillante, comme toujours.</p>'
+      : '<p class="notice">Sur cette version PWA, la communauté reste sur ce téléphone : tes mots et tes cercles ne partent pas sur un serveur pour l\'instant. Les forums des cercles s\'ouvriront une fois connectée à ton compte.</p>') +
+    '<div class="card"><h2>Les cercles et leurs forums</h2><ul class="list" id="circles"></ul></div>' +
     '<div class="card"><h2>Le fil doux</h2>' +
     '<label class="field"><span>Déposer un mot</span><textarea id="fil-text" rows="3" placeholder="Un mot pour la communauté…"></textarea></label>' +
     '<button type="button" class="btn btn-primary btn-big" id="fil-add">Déposer mon mot</button>' +
@@ -2843,7 +2857,16 @@ function viewCommunaute(view) {
         }
       }
     });
-    li.appendChild(document.createElement('br')); li.appendChild(b);
+    li.appendChild(document.createElement('br'));
+    if (joined && isRemoteEnabled() && loadSession()) {
+      const open = document.createElement('button');
+      open.type = 'button'; open.className = 'btn btn-primary btn-small';
+      open.textContent = 'Ouvrir le forum';
+      open.addEventListener('click', () => openForumCircle(name));
+      li.appendChild(open);
+      li.appendChild(document.createTextNode(' '));
+    }
+    li.appendChild(b);
     circles.appendChild(li);
   });
   const fil = $('#fil-list', view);
@@ -2900,6 +2923,398 @@ function viewCommunaute(view) {
   bindCommon(view);
 }
 
+/* ============ Forums des cercles ============
+   Chaque cercle a son forum de discussion, visible uniquement par ses
+   membres (règles RLS côté serveur). Soutiens nommés comme le fil doux,
+   aucun like. Charte douce en haut de chaque cercle ; signalement sur
+   chaque message ; 3 signalements masquent le message automatiquement. */
+const FORUM_CHARTE = 'Ici on s\'écoute, on ne juge pas, et on ne donne pas de conseils médicaux. ' +
+  'Ce qui se dit dans le cercle reste entre ses membres. En cas d\'urgence, appelle le 3114, le 15 ou le 112.';
+let forumCircleName = '';
+let forumCircleId = null;
+let forumTopics = null; // null = en cours de chargement
+let forumTopicsError = '';
+let forumSearch = '';
+let forumNewOpen = false;
+let forumDraftTitle = '';
+let forumDraftBody = '';
+let forumTopic = null;
+let forumMessages = null;
+let forumMessagesError = '';
+let forumDraftReply = '';
+const forumReported = {}; // messageId -> true (signalé pendant cette session)
+
+function forumNames(ids) {
+  const uniq = Array.from(new Set(ids.filter(Boolean)));
+  if (!uniq.length) return Promise.resolve({});
+  return apiFetch('/rest/v1/rpc/get_display_names', { method: 'POST', body: { p_ids: uniq } })
+    .then((names) => {
+      const byId = {};
+      (Array.isArray(names) ? names : []).forEach((n) => { byId[n.id] = n.display_name; });
+      return byId;
+    })
+    .catch(() => ({}));
+}
+function firstName(full) {
+  return full ? String(full).trim().split(/\s+/)[0] : '';
+}
+/* Bouton en deux temps : premier toucher arme, second confirme. */
+function armConfirm(btn, armedLabel, fn) {
+  let armed = false;
+  const original = btn.textContent;
+  btn.addEventListener('click', () => {
+    if (!armed) {
+      armed = true;
+      btn.textContent = armedLabel;
+      setTimeout(() => { armed = false; btn.textContent = original; }, 4000);
+      return;
+    }
+    fn();
+  });
+}
+function openForumCircle(name) {
+  forumCircleName = name;
+  forumCircleId = (S.circleIds && S.circleIds[name]) || null;
+  forumTopics = null; forumTopicsError = ''; forumSearch = '';
+  forumNewOpen = false; forumDraftTitle = ''; forumDraftBody = '';
+  forumTopic = null;
+  openView(viewForumCircle);
+  loadForumTopics();
+}
+async function loadForumTopics() {
+  try {
+    if (!forumCircleId) {
+      const circles = await apiFetch('/rest/v1/circles?select=id,name&order=name.asc');
+      S.circleIds = {};
+      (Array.isArray(circles) ? circles : []).forEach((c) => { S.circleIds[c.name] = c.id; });
+      forumCircleId = S.circleIds[forumCircleName] || null;
+      save();
+    }
+    if (!forumCircleId) throw new Error('Cercle introuvable.');
+    const topics = await apiFetch('/rest/v1/forum_topics?circle_id=eq.' + encodeURIComponent(forumCircleId) +
+      '&select=id,author_id,title,created_at,last_activity_at&order=last_activity_at.desc&limit=100');
+    const list = Array.isArray(topics) ? topics : [];
+    const counts = {};
+    if (list.length) {
+      try {
+        const msgs = await apiFetch('/rest/v1/forum_messages?topic_id=in.(' + list.map((t) => t.id).join(',') +
+          ')&select=topic_id&limit=2000');
+        (Array.isArray(msgs) ? msgs : []).forEach((m) => { counts[m.topic_id] = (counts[m.topic_id] || 0) + 1; });
+      } catch (e) { /* compteurs facultatifs */ }
+    }
+    const names = await forumNames(list.map((t) => t.author_id));
+    forumTopics = list.map((t) => ({
+      id: t.id, title: t.title, author_id: t.author_id,
+      authorName: firstName(names[t.author_id]),
+      createdTs: new Date(t.created_at).getTime(),
+      lastTs: new Date(t.last_activity_at).getTime(),
+      replies: Math.max(0, (counts[t.id] || 1) - 1)
+    }));
+    forumTopicsError = '';
+  } catch (e) {
+    forumTopics = [];
+    forumTopicsError = (e && e.code === 'NETWORK')
+      ? 'Pas de réseau pour l\'instant : les discussions du cercle se chargeront dès que la connexion reviendra.'
+      : 'Les discussions n\'ont pas pu être chargées. Réessaie dans un moment.';
+  }
+  if (currentView === viewForumCircle) renderApp();
+}
+function viewForumCircle(view) {
+  const q = forumSearch.trim().toLowerCase();
+  const topics = (forumTopics || []).filter((t) => !q || t.title.toLowerCase().includes(q));
+  view.innerHTML =
+    backBtn('Communauté') +
+    '<h1>Forum du cercle ' + esc(forumCircleName) + '</h1>' +
+    '<p class="screen-sub">Les discussions entre membres du cercle, de la plus récente à la plus ancienne.</p>' +
+    '<p class="notice">' + esc(FORUM_CHARTE) + '</p>' +
+    '<div class="card"><label class="field"><span>Rechercher une discussion</span>' +
+    '<input type="search" id="forum-search" placeholder="Un mot du titre…" value="' + esc(forumSearch) + '"></label>' +
+    '<button type="button" class="btn btn-primary btn-big" id="forum-new-toggle">' +
+    (forumNewOpen ? 'Fermer le formulaire' : 'Nouvelle discussion') + '</button>' +
+    (forumNewOpen
+      ? '<label class="field"><span>Titre de la discussion</span>' +
+        '<input type="text" id="forum-new-title" maxlength="120" placeholder="De quoi veux-tu parler ?" value="' + esc(forumDraftTitle) + '"></label>' +
+        '<label class="field"><span>Ton premier message</span>' +
+        '<textarea id="forum-new-body" rows="4" maxlength="2000" placeholder="Écris doucement, à ton rythme…">' + esc(forumDraftBody) + '</textarea></label>' +
+        '<button type="button" class="btn btn-primary btn-big" id="forum-new-send">Publier la discussion</button>' +
+        '<p class="muted" id="forum-new-msg" role="status"></p>'
+      : '') +
+    '</div>' +
+    '<div class="card"><h2>Discussions</h2><ul class="list" id="forum-topics"></ul></div>';
+  const list = $('#forum-topics', view);
+  if (forumTopics === null) {
+    list.innerHTML = '<li class="muted">Chargement des discussions…</li>';
+  } else if (forumTopicsError) {
+    list.innerHTML = '<li class="muted">' + esc(forumTopicsError) + '</li>';
+  } else if (!topics.length) {
+    list.innerHTML = '<li class="muted">' + (q
+      ? 'Aucune discussion ne contient ce mot. Essaie un autre mot, ou lance la discussion.'
+      : 'Aucune discussion pour l\'instant dans ce cercle. La première peut être la tienne.') + '</li>';
+  } else {
+    topics.forEach((t) => {
+      const li = document.createElement('li');
+      li.innerHTML = '<strong>' + esc(t.title) + '</strong>' +
+        '<p class="muted">' + (t.authorName ? 'par ' + esc(t.authorName) + ' · ' : '') +
+        t.replies + ' réponse' + (t.replies > 1 ? 's' : '') +
+        ' · dernière activité ' + esc(fmtRelative(t.lastTs)) + '</p>';
+      const open = document.createElement('button');
+      open.type = 'button'; open.className = 'btn btn-ghost btn-small';
+      open.textContent = 'Lire et répondre';
+      open.addEventListener('click', () => openForumTopic(t));
+      li.appendChild(open);
+      if (t.author_id === currentUserId()) {
+        li.appendChild(document.createTextNode(' '));
+        const del = document.createElement('button');
+        del.type = 'button'; del.className = 'btn btn-ghost btn-small';
+        del.textContent = 'Supprimer ma discussion';
+        armConfirm(del, 'Confirmer la suppression ?', async () => {
+          try {
+            await apiFetch('/rest/v1/forum_topics?id=eq.' + encodeURIComponent(t.id), { method: 'DELETE' });
+            announce('Ta discussion a été supprimée.');
+            forumTopics = null; renderApp(); loadForumTopics();
+          } catch (e) { announce(e && e.message ? e.message : 'La suppression n\'a pas pu aboutir. Réessaie dans un moment.'); }
+        });
+        li.appendChild(del);
+      }
+      list.appendChild(li);
+    });
+  }
+  const search = $('#forum-search', view);
+  search.addEventListener('input', () => { forumSearch = search.value; });
+  search.addEventListener('change', () => renderApp());
+  $('#forum-new-toggle', view).addEventListener('click', () => {
+    forumNewOpen = !forumNewOpen;
+    renderApp();
+  });
+  if (forumNewOpen) {
+    const titleEl = $('#forum-new-title', view);
+    const bodyEl = $('#forum-new-body', view);
+    titleEl.addEventListener('input', () => { forumDraftTitle = titleEl.value; });
+    bodyEl.addEventListener('input', () => { forumDraftBody = bodyEl.value; });
+    $('#forum-new-send', view).addEventListener('click', async () => {
+      const title = titleEl.value.trim();
+      const body = bodyEl.value.trim();
+      const msg = $('#forum-new-msg', view);
+      if (!title) { msg.textContent = 'Donne un titre à ta discussion.'; return; }
+      if (!body) { msg.textContent = 'Écris ton premier message.'; return; }
+      msg.textContent = 'Publication en cours…';
+      try {
+        const rows = await apiFetch('/rest/v1/forum_topics', {
+          method: 'POST', prefer: 'return=representation',
+          body: { circle_id: forumCircleId, author_id: currentUserId(), title }
+        });
+        const topic = Array.isArray(rows) && rows[0] ? rows[0] : null;
+        if (!topic) throw new Error('La discussion n\'a pas pu être créée.');
+        try {
+          await apiFetch('/rest/v1/forum_messages', {
+            method: 'POST', prefer: 'return=representation',
+            body: { topic_id: topic.id, author_id: currentUserId(), body }
+          });
+        } catch (e2) {
+          try { await apiFetch('/rest/v1/forum_topics?id=eq.' + encodeURIComponent(topic.id), { method: 'DELETE' }); } catch (e3) { /* rien */ }
+          throw e2;
+        }
+        forumDraftTitle = ''; forumDraftBody = ''; forumNewOpen = false;
+        announce('Ta discussion est publiée dans le cercle ' + forumCircleName + '.');
+        openForumTopic({
+          id: topic.id, title, author_id: currentUserId(),
+          authorName: firstName(S.profile && S.profile.display_name),
+          createdTs: Date.now(), lastTs: Date.now(), replies: 0
+        });
+      } catch (e) {
+        msg.textContent = (e && e.code === 'NETWORK')
+          ? 'Pas de réseau pour l\'instant : ton texte est gardé ici, réessaie dès que la connexion revient.'
+          : (e && e.message ? e.message : 'La publication n\'a pas pu aboutir. Réessaie dans un moment.');
+      }
+    });
+  }
+  bindCommon(view);
+}
+function openForumTopic(topic) {
+  forumTopic = topic;
+  forumMessages = null; forumMessagesError = ''; forumDraftReply = '';
+  openView(viewForumTopic);
+  loadForumMessages();
+}
+async function loadForumMessages() {
+  if (!forumTopic) return;
+  const topicId = forumTopic.id;
+  try {
+    const rows = await apiFetch('/rest/v1/forum_messages?topic_id=eq.' + encodeURIComponent(topicId) +
+      '&select=id,author_id,body,hidden,created_at&order=created_at.asc&limit=200');
+    const list = Array.isArray(rows) ? rows : [];
+    const supports = {};
+    if (list.length) {
+      try {
+        const sup = await apiFetch('/rest/v1/forum_message_supports?message_id=in.(' +
+          list.map((m) => m.id).join(',') + ')&select=message_id,author_id,kind');
+        (Array.isArray(sup) ? sup : []).forEach((s) => {
+          if (!supports[s.message_id]) supports[s.message_id] = { counts: { la: 0, crois: 0, courage: 0 }, mine: [] };
+          if (supports[s.message_id].counts[s.kind] != null) supports[s.message_id].counts[s.kind]++;
+          if (s.author_id === currentUserId()) supports[s.message_id].mine.push(s.kind);
+        });
+      } catch (e) { /* soutiens facultatifs */ }
+    }
+    const names = await forumNames(list.map((m) => m.author_id));
+    if (!forumTopic || forumTopic.id !== topicId) return;
+    forumMessages = list.map((m) => ({
+      id: m.id, author_id: m.author_id, body: m.body, hidden: !!m.hidden,
+      ts: new Date(m.created_at).getTime(),
+      authorName: firstName(names[m.author_id]),
+      supports: (supports[m.id] && supports[m.id].counts) || { la: 0, crois: 0, courage: 0 },
+      mySupports: (supports[m.id] && supports[m.id].mine) || []
+    }));
+    forumMessagesError = '';
+  } catch (e) {
+    if (!forumTopic || forumTopic.id !== topicId) return;
+    forumMessages = [];
+    forumMessagesError = (e && e.code === 'NETWORK')
+      ? 'Pas de réseau pour l\'instant : la discussion se chargera dès que la connexion reviendra.'
+      : 'La discussion n\'a pas pu être chargée. Réessaie dans un moment.';
+  }
+  if (currentView === viewForumTopic) renderApp();
+}
+function viewForumTopic(view) {
+  const t = forumTopic || { title: '', author_id: null };
+  view.innerHTML =
+    '<button type="button" class="btn btn-ghost" id="forum-back">← Forum du cercle ' + esc(forumCircleName) + '</button>' +
+    '<h1>' + esc(t.title) + '</h1>' +
+    '<p class="notice">' + esc(FORUM_CHARTE) + '</p>' +
+    '<div class="card"><ul class="list" id="forum-messages"></ul></div>' +
+    '<div class="card"><label class="field"><span>Répondre à la discussion</span>' +
+    '<textarea id="forum-reply" rows="3" maxlength="2000" placeholder="Ta réponse, en douceur…">' + esc(forumDraftReply) + '</textarea></label>' +
+    '<button type="button" class="btn btn-primary btn-big" id="forum-reply-send">Envoyer ma réponse</button>' +
+    '<p class="muted" id="forum-reply-msg" role="status"></p></div>' +
+    (t.author_id === currentUserId()
+      ? '<div class="card"><button type="button" class="btn btn-ghost" id="forum-topic-delete">Supprimer ma discussion</button></div>'
+      : '');
+  const list = $('#forum-messages', view);
+  if (forumMessages === null) {
+    list.innerHTML = '<li class="muted">Chargement de la discussion…</li>';
+  } else if (forumMessagesError) {
+    list.innerHTML = '<li class="muted">' + esc(forumMessagesError) + '</li>';
+  } else if (!forumMessages.length) {
+    list.innerHTML = '<li class="muted">Aucun message pour l\'instant.</li>';
+  } else {
+    forumMessages.forEach((m) => {
+      const li = document.createElement('li');
+      if (m.hidden) {
+        li.innerHTML = '<p class="muted"><em>Message masqué après signalements.</em></p>';
+      } else {
+        li.innerHTML = '<p>' + esc(m.body) + '</p>' +
+          '<p class="muted">' + (m.authorName ? esc(m.authorName) + ' · ' : '') + esc(fmtRelative(m.ts)) + '</p>';
+        const row = document.createElement('div'); row.className = 'row';
+        [['la', 'Je suis là'], ['crois', 'Je te crois'], ['courage', 'Courage']].forEach(([key, label]) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'btn btn-ghost btn-small';
+          const mine = m.mySupports.includes(key);
+          b.textContent = label + (m.supports[key] ? ' (' + m.supports[key] + ')' : '') + (mine ? ' ✓' : '');
+          b.setAttribute('aria-pressed', mine ? 'true' : 'false');
+          b.addEventListener('click', async () => {
+            try {
+              if (mine) {
+                await apiFetch('/rest/v1/forum_message_supports?message_id=eq.' + encodeURIComponent(m.id) +
+                  '&author_id=eq.' + encodeURIComponent(currentUserId()) + '&kind=eq.' + key, { method: 'DELETE' });
+                m.supports[key] = Math.max(0, m.supports[key] - 1);
+                m.mySupports = m.mySupports.filter((k) => k !== key);
+              } else {
+                await apiFetch('/rest/v1/forum_message_supports', {
+                  method: 'POST', prefer: 'return=representation',
+                  body: { message_id: m.id, author_id: currentUserId(), kind: key }
+                });
+                m.supports[key]++; m.mySupports = m.mySupports.concat(key);
+              }
+              renderApp();
+            } catch (e) { announce(e && e.message ? e.message : 'Le soutien n\'a pas pu partir. Réessaie dans un moment.'); }
+          });
+          row.appendChild(b);
+        });
+        li.appendChild(row);
+      }
+      const actions = document.createElement('div'); actions.className = 'row';
+      if (m.author_id === currentUserId()) {
+        const del = document.createElement('button');
+        del.type = 'button'; del.className = 'btn btn-ghost btn-small';
+        del.textContent = 'Supprimer mon message';
+        armConfirm(del, 'Confirmer la suppression ?', async () => {
+          try {
+            await apiFetch('/rest/v1/forum_messages?id=eq.' + encodeURIComponent(m.id), { method: 'DELETE' });
+            announce('Ton message a été supprimé.');
+            forumMessages = null; renderApp(); loadForumMessages();
+          } catch (e) { announce(e && e.message ? e.message : 'La suppression n\'a pas pu aboutir. Réessaie dans un moment.'); }
+        });
+        actions.appendChild(del);
+      } else if (!m.hidden) {
+        const rep = document.createElement('button');
+        rep.type = 'button'; rep.className = 'btn btn-ghost btn-small';
+        rep.textContent = forumReported[m.id] ? 'Signalé ✓' : 'Signaler';
+        rep.disabled = !!forumReported[m.id];
+        armConfirm(rep, 'Confirmer le signalement ?', async () => {
+          try {
+            await apiFetch('/rest/v1/forum_reports', {
+              method: 'POST', prefer: 'return=representation',
+              body: { message_id: m.id, reporter_id: currentUserId() }
+            });
+            forumReported[m.id] = true;
+            announce('Merci, ton signalement est enregistré. Après 3 signalements, le message est masqué en attendant modération.');
+            renderApp();
+          } catch (e) {
+            if (e && e.status === 409) {
+              forumReported[m.id] = true;
+              announce('Tu avais déjà signalé ce message : il est bien pris en compte.');
+              renderApp();
+            } else {
+              announce(e && e.message ? e.message : 'Le signalement n\'a pas pu partir. Réessaie dans un moment.');
+            }
+          }
+        });
+        actions.appendChild(rep);
+      }
+      if (actions.childNodes.length) li.appendChild(actions);
+      list.appendChild(li);
+    });
+  }
+  $('#forum-back', view).addEventListener('click', () => {
+    forumTopic = null;
+    openView(viewForumCircle);
+    loadForumTopics();
+  });
+  const replyEl = $('#forum-reply', view);
+  replyEl.addEventListener('input', () => { forumDraftReply = replyEl.value; });
+  $('#forum-reply-send', view).addEventListener('click', async () => {
+    const body = replyEl.value.trim();
+    const msg = $('#forum-reply-msg', view);
+    if (!body) { msg.textContent = 'Écris ta réponse avant de l\'envoyer.'; return; }
+    msg.textContent = 'Envoi en cours…';
+    try {
+      await apiFetch('/rest/v1/forum_messages', {
+        method: 'POST', prefer: 'return=representation',
+        body: { topic_id: forumTopic.id, author_id: currentUserId(), body }
+      });
+      forumDraftReply = '';
+      announce('Ta réponse est publiée.');
+      forumMessages = null; renderApp(); loadForumMessages();
+    } catch (e) {
+      msg.textContent = (e && e.code === 'NETWORK')
+        ? 'Pas de réseau pour l\'instant : ton texte est gardé ici, réessaie dès que la connexion revient.'
+        : (e && e.message ? e.message : 'Ta réponse n\'a pas pu partir. Réessaie dans un moment.');
+    }
+  });
+  const topicDel = $('#forum-topic-delete', view);
+  if (topicDel) {
+    armConfirm(topicDel, 'Confirmer la suppression de la discussion ?', async () => {
+      try {
+        await apiFetch('/rest/v1/forum_topics?id=eq.' + encodeURIComponent(forumTopic.id), { method: 'DELETE' });
+        announce('Ta discussion a été supprimée.');
+        forumTopic = null;
+        openView(viewForumCircle);
+        loadForumTopics();
+      } catch (e) { announce(e && e.message ? e.message : 'La suppression n\'a pas pu aboutir. Réessaie dans un moment.'); }
+    });
+  }
+  bindCommon(view);
+}
+
 /* ============ Vue Plus ============ */
 function viewPlus(view) {
   view.innerHTML =
@@ -2924,7 +3339,7 @@ function viewHow(view) {
     '<h1>Comment ça marche</h1><p class="screen-sub">Kintsugi en quatre idées simples.</p>' +
     '<div class="card"><h2>1. Ton binôme</h2><p>Une personne aidée et un aidant avancent ensemble : humeur du jour, contrat, demandes d\'aide. Une personne aidée peut aussi aider quelqu\'un d\'autre, avec un second profil.</p></div>' +
     '<div class="card"><h2>2. Ton quotidien</h2><p>L\'agenda te rappelle tes rendez-vous et ce qu\'il faut préparer. Les traitements te proposent Pris, Plus tard ou Je ne le prends pas, sans jugement.</p></div>' +
-    '<div class="card"><h2>3. La communauté</h2><p>Des cercles par vécu partagé et un fil doux : on dépose un mot, on répond « Je suis là », « Je te crois », « Courage ». Pas de likes, pas de classement.</p></div>' +
+    '<div class="card"><h2>3. La communauté</h2><p>Des cercles par vécu partagé, chacun avec son forum de discussion entre membres, et un fil doux : on dépose un mot, on répond « Je suis là », « Je te crois », « Courage ». Pas de likes, pas de classement.</p></div>' +
     '<div class="card"><h2>4. Les jours difficiles</h2><p>Le mode Jour difficile est toujours là, même sans connexion : ancrage 5-4-3-2-1, respiration, et les numéros 3114, 15 et 112.</p></div>';
   bindCommon(view);
 }
