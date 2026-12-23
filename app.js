@@ -59,7 +59,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v15';
+const APP_VERSION = 'v16';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
