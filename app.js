@@ -59,7 +59,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v14';
+const APP_VERSION = 'v15';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -1400,6 +1400,7 @@ function renderApp() {
   else if (currentTab === 'binome') viewBinome(view);
   else if (currentTab === 'agenda') viewAgenda(view);
   else if (currentTab === 'communaute') viewCommunaute(view);
+  else if (currentTab === 'amis') viewSysteme(view, true);
   else viewPlus(view);
   // Nouvel écran : on arrête la lecture en cours et on annonce le titre.
   // Même écran re-rendu (synchronisation) : on ne coupe pas la lecture.
@@ -4236,15 +4237,16 @@ function bindAlterSearch(view, inputId, rowAttr) {
   };
   input.addEventListener('input', apply); apply();
 }
-function viewSysteme(view) {
+function viewSysteme(view, asTab) {
   if (!SYS.loaded) {
-    view.innerHTML = backBtn('Accueil') + '<h1>Système</h1><p class="muted">Chargement…</p>';
+    view.innerHTML = (asTab ? '' : backBtn('Accueil')) + '<h1>' + (asTab ? 'Amis' : 'Système') + '</h1><p class="muted">Chargement…</p>';
     bindCommon(view);
-    sysLoad(true).then(() => { if (currentView === viewSysteme) renderApp(); });
+    sysLoad(true).then(() => { if (currentView === viewSysteme || currentTab === 'amis') renderApp(); });
     return;
   }
   const isSys = SYS.profile && SYS.profile.is_system;
-  let html = backBtn('Accueil') + '<h1>' + (isSys ? 'Mon système' : 'Systèmes partagés avec moi') + '</h1>' +
+  if (asTab && isSys && SYS.tab === 'alters') SYS.tab = 'proches';
+  let html = (asTab ? '' : backBtn('Accueil')) + '<h1>' + (asTab ? 'Amis' : (isSys ? 'Mon système' : 'Systèmes partagés avec moi')) + '</h1>' +
     '<p class="screen-sub">' + (isSys
       ? 'Tes alters, ton front et ton inner world. Privé par défaut : seuls les proches que tu invites peuvent regarder.'
       : 'Tu peux regarder le front, les alters et l’inner world des systèmes qui t’ont invité·e, en lecture seule.') + '</p>';
