@@ -59,7 +59,7 @@ function countdownText(ts) {
    Moteur commun : file de phrases lues une à une, Pause/Reprendre fiables,
    surlignage du passage en cours. Les boutons Écouter existants passent
    par le même moteur (speak/stopSpeak gardent leur rôle). */
-const APP_VERSION = 'v13';
+const APP_VERSION = 'v14';
 const SPEECH_RATES = { lente: 0.8, normale: 0.95, rapide: 1.2 };
 let ttsQueue = []; // [{text, el}]
 let ttsIndex = 0;
@@ -2139,6 +2139,7 @@ function viewAccueil(view) {
         '<p class="mood-word">' + esc(MOOD_STEPS[mood.level - 1].w) + ' <span class="muted">(' + mood.level + '/10, ' + esc(fmtTime(mood.ts)) + ')</span></p>'
       : '<p>Tu n\'as pas encore indiqué ton humeur aujourd\'hui.</p>') +
     '<button type="button" class="btn btn-primary btn-big" data-action="go-mood">' + (mood ? 'Mettre à jour mon humeur' : 'Dire comment je vais') + '</button></div>' +
+    systemHomeCardHtml() +
     (partnerMood
       ? '<div class="card"><h2>L\'humeur de ' + esc(binomeName(partnerMood.binome_id) || 'la personne que tu aides') + '</h2>' +
         '<p class="mood-emoji" aria-hidden="true">' + MOOD_STEPS[partnerMood.level - 1].e + '</p>' +
@@ -2164,6 +2165,7 @@ function viewAccueil(view) {
       ? 'Ton compte est relié au serveur Kintsugi : ton binôme voit ton humeur et votre agenda partagé. Les traitements, la fiche incident et la communauté restent pour l\'instant sur ce téléphone.'
       : 'Version PWA : tes données restent sur ce téléphone, sans synchronisation entre téléphones pour l\'instant.') + '</p>';
   bindCommon(view);
+  bindSystemHome(view);
 }
 
 /* ============ Vue Humeur ============ */
@@ -3572,6 +3574,7 @@ function viewPlus(view) {
   view.innerHTML =
     '<h1>Plus</h1><p class="screen-sub">Tout le reste de Kintsugi, rangé simplement.</p>' +
     '<div class="card"><ul class="list">' +
+     '<li><button type="button" class="btn btn-ghost btn-big" data-action="go-systeme">🌸 Système et alters</button></li>' +
     '<li><button type="button" class="btn btn-ghost btn-big" data-action="go-fiche">🆘 Ma fiche incident</button></li>' +
     '<li><button type="button" class="btn btn-ghost btn-big" data-action="go-fiches">📖 Fiches des troubles</button></li>' +
     '<li><button type="button" class="btn btn-ghost btn-big" data-action="go-meds">💊 Mes traitements</button></li>' +
@@ -3771,6 +3774,7 @@ function viewSettings(view) {
     '<label class="field"><span>Profil aidant : mes disponibilités, mes limites</span><textarea id="prof-aidant-notes" rows="2">' + esc((S.profile.aidant_profile && S.profile.aidant_profile.disponibilites) || '') + '</textarea></label>' +
     '<button type="button" class="btn btn-primary" id="prof-save">Enregistrer mon profil</button>' +
     '<p id="prof-msg" class="info" role="status"></p></div>' +
+    systemSettingsHtml() +
     '<div class="card settings-group"><h2>Apparence</h2>' +
     '<p>Thème</p>' + segControl('set-theme', [['clair', 'Clair (blanc)'], ['fonce', 'Foncé'], ['auto', 'Automatique'], ['noel', 'Noël 🎄']], S.settings.theme) +
     '</div>' +
@@ -3808,6 +3812,8 @@ function viewSettings(view) {
     if (isRemoteEnabled()) { try { applyProfileToState(await ensureMyProfile({ is_aidant: true })); renderApp(); } catch (e) { announce(e.message); } }
   });
   renderDisorderChoices($('#prof-disorders', view), S.profile.disorders);
+  bindSystemSettings(view);
+  bindCommon(view);
   $('#prof-save', view).addEventListener('click', async () => {
     const msg = $('#prof-msg', view);
     S.profile = {
@@ -4116,6 +4122,608 @@ function renderJourDifficile(view) {
   });
 }
 
+/* ============ Espace Système (alters, front, inner world, proches) ============ */
+let SYS = { loaded: false, loading: false, profile: null, alters: [], places: [], front: [],
+  access: [], shared: [], invitations: [], error: '', tab: 'alters', search: '',
+  sharedOwner: null, sharedData: null, pendingCode: '' };
+function sysNorm(s) { return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''); }
+function sysEsc(s) { return esc(s == null ? '' : s); }
+function presenceLabel(p) { return p === 'front' ? 'Front' : p === 'co-front' ? 'Co-front' : 'Co-conscient'; }
+async function sysLoad(force) {
+  if (!isRemoteEnabled() || !currentUserId()) { SYS.loaded = true; return; }
+  if (SYS.loading || (SYS.loaded && !force)) return;
+  SYS.loading = true;
+  try {
+    const me = currentUserId();
+    const [prof, alters, places, front, access, shared, inv] = await Promise.all([
+      apiFetch('/rest/v1/system_profiles?owner_id=eq.' + me + '&select=*'),
+      apiFetch('/rest/v1/system_alters?owner_id=eq.' + me + '&select=*&order=name.asc'),
+      apiFetch('/rest/v1/system_places?owner_id=eq.' + me + '&select=*&order=name.asc'),
+      apiFetch('/rest/v1/system_front?owner_id=eq.' + me + '&select=*'),
+      apiFetch('/rest/v1/system_access?owner_id=eq.' + me + '&select=*&order=created_at.asc'),
+      apiFetch('/rest/v1/system_access?viewer_id=eq.' + me + '&select=*&order=created_at.asc'),
+      apiFetch('/rest/v1/system_invitations?owner_id=eq.' + me + '&accepted_at=is.null&revoked=eq.false&order=created_at.desc&select=*')
+    ]);
+    SYS.profile = prof && prof[0] ? prof[0] : null;
+    SYS.alters = alters || []; SYS.places = places || [];
+    SYS.front = front && front[0] ? (front[0].entries || []) : [];
+    SYS.access = access || []; SYS.shared = shared || []; SYS.invitations = inv || [];
+    SYS.error = '';
+  } catch (e) { SYS.error = e.message || 'Chargement impossible.'; }
+  SYS.loading = false; SYS.loaded = true;
+}
+async function sysSetChoice(isSystem) {
+  const me = currentUserId();
+  const body = { owner_id: me, is_system: isSystem,
+    system_name: SYS.profile ? SYS.profile.system_name || '' : '', updated_at: new Date().toISOString() };
+  const rows = await apiFetch('/rest/v1/system_profiles?on_conflict=owner_id', {
+    method: 'POST', prefer: 'resolution=merge-duplicates,return=representation', body });
+  SYS.profile = rows && rows[0] ? rows[0] : body;
+}
+function sysAlterById(id, list) { return (list || SYS.alters).find((a) => a.id === id) || null; }
+function sysAvatar(a, size) {
+  const s = size || 52;
+  if (a && a.photo) return '<img class="sys-avatar" style="width:' + s + 'px;height:' + s + 'px" src="' + sysEsc(a.photo) + '" alt="">';
+  return '<span class="sys-avatar sys-avatar-fallback" style="width:' + s + 'px;height:' + s + 'px;background:' +
+    sysEsc((a && a.color) || '#db2777') + '" aria-hidden="true">' + sysEsc((a && a.symbol) || '🌸') + '</span>';
+}
+function sysFrontHtml(entries, alters) {
+  if (!entries || !entries.length) return '<p class="muted">Personne n’est noté au front pour l’instant.</p>';
+  return '<ul class="list">' + entries.map((e) => {
+    const a = sysAlterById(e.alter_id, alters);
+    return '<li><div class="row">' + sysAvatar(a, 48) + '<span class="grow"><strong>' +
+      sysEsc(a ? a.name : 'Alter') + '</strong>' + (a && a.pronouns ? ' <span class="muted">(' + sysEsc(a.pronouns) + ')</span>' : '') +
+      '<br><span class="chip">' + presenceLabel(e.presence) + '</span></span></div></li>';
+  }).join('') + '</ul>';
+}
+function systemHomeCardHtml() {
+  if (!isRemoteEnabled() || !currentUserId()) return '';
+  if (!SYS.loaded) {
+    sysLoad().then(() => { if (currentTab === 'accueil' && !currentView) renderApp(); });
+    return '<div class="card"><h2>🌸 Système et alters</h2><p class="muted">Chargement…</p></div>';
+  }
+  if (!SYS.profile || SYS.profile.is_system === null || SYS.profile.is_system === undefined) {
+    return '<div class="card"><h2>🌸 Es-tu un système ?</h2>' +
+      '<p>Si tu es un système, tu pourras noter tes alters, qui front et ton inner world, et inviter des proches à les regarder. ' +
+      'Si tu n’es pas un système, tu pourras regarder les systèmes des personnes qui t’invitent. Rien n’est visible sans invitation.</p>' +
+      '<button type="button" class="btn btn-primary btn-big" id="sys-choice-yes">Je suis un système</button>' +
+      '<button type="button" class="btn btn-ghost btn-big" id="sys-choice-no">Je ne suis pas un système</button>' +
+      '<p id="sys-home-msg" class="info" role="status"></p></div>';
+  }
+  if (SYS.profile.is_system) {
+    return '<div class="card"><h2>🌸 Mon système</h2>' + sysFrontHtml(SYS.front, SYS.alters) +
+      '<button type="button" class="btn btn-primary btn-big" data-action="go-systeme">Ouvrir mon espace système</button></div>';
+  }
+  return '<div class="card"><h2>🌸 Systèmes que je peux regarder</h2><p>' +
+    (SYS.shared.length ? SYS.shared.length + ' système(s) partagé(s) avec toi.' :
+      'Aucun pour l’instant. Si un système t’invite avec un code ou un lien, tu pourras regarder son front, ses alters et son inner world.') +
+    '</p><button type="button" class="btn btn-primary btn-big" data-action="go-systeme">Ouvrir les systèmes partagés</button></div>';
+}
+function bindSystemHome(view) {
+  const yes = $('#sys-choice-yes', view), no = $('#sys-choice-no', view);
+  const choose = async (v) => {
+    try { await sysSetChoice(v); openView(viewSysteme); }
+    catch (e) { const m = $('#sys-home-msg', view); if (m) m.textContent = e.message; }
+  };
+  if (yes) yes.addEventListener('click', () => choose(true));
+  if (no) no.addEventListener('click', () => choose(false));
+}
+async function sysCompressImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    const scale = Math.min(1, 800 / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    c.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    let d = c.toDataURL('image/jpeg', 0.75);
+    if (d.length > 450000) d = c.toDataURL('image/jpeg', 0.55);
+    if (d.length > 650000) throw new Error('Cette image reste trop lourde. Essaie une image plus petite.');
+    return d;
+  } finally { URL.revokeObjectURL(url); }
+}
+function sysSearchHtml(id, value) {
+  return '<label class="field"><span>🔎 Rechercher un alter</span>' +
+    '<input type="search" id="' + id + '" value="' + sysEsc(value || '') + '" placeholder="Tape un nom…" autocomplete="off"></label>';
+}
+function bindAlterSearch(view, inputId, rowAttr) {
+  const input = $('#' + inputId, view); if (!input) return;
+  const rows = $$('[' + rowAttr + ']', view);
+  const apply = () => {
+    const q = sysNorm(input.value.trim());
+    rows.forEach((r) => { r.hidden = !!q && !r.getAttribute(rowAttr).includes(q); });
+  };
+  input.addEventListener('input', apply); apply();
+}
+function viewSysteme(view) {
+  if (!SYS.loaded) {
+    view.innerHTML = backBtn('Accueil') + '<h1>Système</h1><p class="muted">Chargement…</p>';
+    bindCommon(view);
+    sysLoad(true).then(() => { if (currentView === viewSysteme) renderApp(); });
+    return;
+  }
+  const isSys = SYS.profile && SYS.profile.is_system;
+  let html = backBtn('Accueil') + '<h1>' + (isSys ? 'Mon système' : 'Systèmes partagés avec moi') + '</h1>' +
+    '<p class="screen-sub">' + (isSys
+      ? 'Tes alters, ton front et ton inner world. Privé par défaut : seuls les proches que tu invites peuvent regarder.'
+      : 'Tu peux regarder le front, les alters et l’inner world des systèmes qui t’ont invité·e, en lecture seule.') + '</p>';
+  if (SYS.error) html += '<p class="error" role="alert">' + sysEsc(SYS.error) + '</p>';
+  if (SYS.pendingCode) {
+    html += '<div class="card"><h2>Invitation reçue</h2><p>Un système t’invite à regarder son front, ses alters et son inner world.</p>' +
+      '<button type="button" class="btn btn-primary btn-big" id="sys-accept-pending">Accepter l’invitation</button>' +
+      '<p id="sys-join-msg" class="info" role="status"></p></div>';
+  }
+  if (isSys) html += sysOwnHtml();
+  html += sysSharedHtml();
+  view.innerHTML = html;
+  bindCommon(view);
+  bindSysteme(view);
+}
+function sysOwnHtml() {
+  const name = SYS.profile.system_name || '';
+  let html = '<div class="card"><h2>Qui front ?</h2>' + sysFrontHtml(SYS.front, SYS.alters) +
+    '<button type="button" class="btn btn-primary btn-big" id="sys-front-edit">Noter qui front</button>' +
+    '<label class="field"><span>Nom du système (facultatif)</span><input type="text" id="sys-name" value="' + sysEsc(name) + '"></label>' +
+    '<button type="button" class="btn btn-ghost" id="sys-name-save">Enregistrer le nom</button></div>';
+  html += '<div class="card"><div class="row" role="tablist" aria-label="Espace système">' +
+    [['alters', 'Alters'], ['inner', 'Inner world'], ['proches', 'Proches invités']].map(([k, l]) =>
+      '<button type="button" class="btn ' + (SYS.tab === k ? 'btn-primary' : 'btn-ghost') + '" data-sys-tab="' + k + '" aria-pressed="' + (SYS.tab === k) + '">' + l + '</button>').join('') +
+    '</div>';
+  if (SYS.tab === 'alters') {
+    html += sysSearchHtml('sys-alter-search', SYS.search) +
+      '<button type="button" class="btn btn-primary btn-big" id="sys-alter-new">+ Ajouter un alter</button>' +
+      '<label class="field"><span>Importer depuis Identiss (fichier d’export JSON)</span>' +
+      '<input type="file" id="sys-import" accept="application/json,.json"></label>' +
+      '<p id="sys-import-msg" class="info" role="status"></p>' +
+      sysAlterListHtml(SYS.alters, true);
+  } else if (SYS.tab === 'inner') {
+    html += '<button type="button" class="btn btn-primary btn-big" id="sys-place-new">+ Ajouter un lieu</button>' +
+      sysInnerHtml(SYS.places, SYS.alters, true);
+  } else {
+    html += sysProchesHtml();
+  }
+  return html + '</div>';
+}
+function sysAlterListHtml(alters, editable) {
+  const list = alters.slice().sort((a, b) => (a.archived - b.archived) || a.name.localeCompare(b.name, 'fr'));
+  if (!list.length) return '<p class="muted">Aucun alter pour l’instant.</p>';
+  return '<ul class="list">' + list.map((a) =>
+    '<li data-sys-alter-row="' + sysEsc(sysNorm(a.name + ' ' + (a.pronouns || ''))) + '">' +
+    '<div class="row">' + sysAvatar(a, 52) + '<span class="grow"><strong>' + sysEsc(a.name) + '</strong>' +
+    (a.pronouns ? ' <span class="muted">(' + sysEsc(a.pronouns) + ')</span>' : '') +
+    (a.archived ? ' <span class="chip">Archivé</span>' : '') +
+    (a.role ? '<br><span class="muted">' + sysEsc(a.role) + '</span>' : '') + '</span>' +
+    '<button type="button" class="btn btn-ghost" data-sys-alter="' + a.id + '">Profil</button></div></li>').join('') + '</ul>';
+}
+function sysInnerHtml(places, alters, editable) {
+  let html = '<div class="sys-map" role="group" aria-label="Carte de l’inner world">' +
+    places.map((p) => '<button type="button" class="sys-place" style="left:' + Number(p.x) + '%;top:' + Number(p.y) +
+      '%;border-color:' + sysEsc(p.color || '#db2777') + '" data-sys-place="' + p.id + '" aria-label="Lieu ' + sysEsc(p.name) + '">' +
+      (p.image ? '<img src="' + sysEsc(p.image) + '" alt="">' : '<span aria-hidden="true">' + sysEsc(p.symbol || '🏡') + '</span>') +
+      '<strong>' + sysEsc(p.name) + '</strong></button>').join('') +
+    (places.length ? '' : '<p class="sys-map-empty">Aucun lieu pour l’instant.</p>') + '</div>';
+  html += '<h3>Lieux</h3>' + (places.length ? '<ul class="list">' + places.map((p) => {
+    const residents = (p.resident_ids || []).map((id) => sysAlterById(id, alters)).filter(Boolean);
+    return '<li><div class="row"><span aria-hidden="true">' + sysEsc(p.symbol || '🏡') + '</span>' +
+      '<span class="grow"><strong>' + sysEsc(p.name) + '</strong>' +
+      (residents.length ? '<br><span class="muted">Y vivent : ' + sysEsc(residents.map((r) => r.name).join(', ')) + '</span>' : '') +
+      '</span><button type="button" class="btn btn-ghost" data-sys-place="' + p.id + '">' + (editable ? 'Ouvrir' : 'Regarder') + '</button></div></li>';
+  }).join('') + '</ul>' : '<p class="muted">Aucun lieu.</p>');
+  return html;
+}
+function sysProchesHtml() {
+  const now = Date.now();
+  let html = '<p>Invite un proche avec un code ou un lien. Il pourra regarder ton front, tes alters et ton inner world, sans rien modifier. ' +
+    'Chaque invitation vaut 7 jours, sert une fois, et tu peux retirer un accès à tout moment.</p>' +
+    '<button type="button" class="btn btn-primary btn-big" id="sys-invite-new">Créer une invitation</button>' +
+    '<p id="sys-invite-msg" class="info" role="status"></p>';
+  const active = SYS.invitations.filter((i) => new Date(i.expires_at).getTime() > now);
+  if (active.length) {
+    html += '<h3>Invitations en attente</h3><ul class="list">' + active.map((i) => {
+      const link = location.origin + location.pathname + '?systeme=' + encodeURIComponent(i.code);
+      return '<li><p>Code : <strong>' + sysEsc(i.code) + '</strong><br><span class="muted">Expire le ' +
+        sysEsc(fmtDateTime(new Date(i.expires_at).getTime())) + '</span></p>' +
+        '<div class="row"><button type="button" class="btn btn-ghost" data-sys-copy="' + sysEsc(i.code) + '">Copier le code</button>' +
+        '<button type="button" class="btn btn-ghost" data-sys-copy="' + sysEsc(link) + '">Copier le lien</button>' +
+        '<button type="button" class="btn btn-ghost" data-sys-share="' + sysEsc(link) + '">Partager le lien</button>' +
+        '<button type="button" class="btn btn-ghost" data-sys-revoke="' + i.id + '">Révoquer</button></div></li>';
+    }).join('') + '</ul>';
+  }
+  html += '<h3>Proches qui peuvent regarder</h3>' + (SYS.access.length
+    ? '<ul class="list">' + SYS.access.map((a) => '<li><div class="row"><span class="grow"><strong>' +
+      sysEsc(a.viewer_name || 'Un proche') + '</strong><br><span class="muted">Depuis le ' +
+      sysEsc(fmtDateTime(new Date(a.created_at).getTime())) + '</span></span>' +
+      '<button type="button" class="btn btn-ghost" data-sys-remove-access="' + a.viewer_id + '">Retirer l’accès</button></div></li>').join('') + '</ul>'
+    : '<p class="muted">Personne pour l’instant.</p>');
+  return html;
+}
+function sysSharedHtml() {
+  let html = '<div class="card"><h2>Systèmes partagés avec moi</h2>' +
+    '<label class="field"><span>Code d’invitation reçu</span><input type="text" id="sys-join-code" autocomplete="off" autocapitalize="characters" placeholder="Par exemple ABCD2345"></label>' +
+    '<button type="button" class="btn btn-primary" id="sys-join">Rejoindre avec ce code</button>' +
+    '<p id="sys-join-msg2" class="info" role="status"></p>';
+  if (!SYS.shared.length) html += '<p class="muted">Aucun système partagé avec toi pour l’instant.</p>';
+  else html += '<ul class="list">' + SYS.shared.map((a) =>
+    '<li><div class="row"><span class="grow"><strong>' + sysEsc(a.owner_name || 'Un système') + '</strong></span>' +
+    '<button type="button" class="btn btn-primary" data-sys-shared="' + a.owner_id + '">Regarder</button>' +
+    '<button type="button" class="btn btn-ghost" data-sys-leave="' + a.owner_id + '">Quitter</button></div></li>').join('') + '</ul>';
+  if (SYS.sharedOwner && SYS.sharedData) {
+    const d = SYS.sharedData;
+    html += '<h3>' + sysEsc(d.profile && d.profile.system_name ? d.profile.system_name : 'Système partagé') + '</h3>' +
+      '<h4>Qui front ?</h4>' + sysFrontHtml(d.front, d.alters) +
+      '<h4>Alters</h4>' + sysSearchHtml('sys-shared-search', '') + sysAlterListHtml(d.alters, false) +
+      '<h4>Inner world</h4>' + sysInnerHtml(d.places, d.alters, false);
+  }
+  return html + '</div>';
+}
+function bindSysteme(view) {
+  $$('[data-sys-tab]', view).forEach((b) => b.addEventListener('click', () => { SYS.tab = b.dataset.sysTab; renderApp(); }));
+  const search = $('#sys-alter-search', view);
+  if (search) { bindAlterSearch(view, 'sys-alter-search', 'data-sys-alter-row');
+    search.addEventListener('input', () => { SYS.search = search.value; }); }
+  bindAlterSearch(view, 'sys-shared-search', 'data-sys-alter-row');
+  const nameSave = $('#sys-name-save', view);
+  if (nameSave) nameSave.addEventListener('click', async () => {
+    try {
+      const rows = await apiFetch('/rest/v1/system_profiles?owner_id=eq.' + currentUserId(), {
+        method: 'PATCH', prefer: 'return=representation',
+        body: { system_name: $('#sys-name', view).value.trim(), updated_at: new Date().toISOString() } });
+      if (rows && rows[0]) SYS.profile = rows[0];
+      announce('Nom du système enregistré.');
+    } catch (e) { announce(e.message); }
+  });
+  const frontBtn = $('#sys-front-edit', view);
+  if (frontBtn) frontBtn.addEventListener('click', () => openView(viewSysFront));
+  const newAlter = $('#sys-alter-new', view);
+  if (newAlter) newAlter.addEventListener('click', () => openView((v) => viewSysAlterForm(v, null)));
+  const newPlace = $('#sys-place-new', view);
+  if (newPlace) newPlace.addEventListener('click', () => openView((v) => viewSysPlaceForm(v, null)));
+  $$('[data-sys-alter]', view).forEach((b) => b.addEventListener('click', () => {
+    const inShared = SYS.sharedData && SYS.sharedData.alters.some((a) => a.id === b.dataset.sysAlter);
+    const a = inShared ? sysAlterById(b.dataset.sysAlter, SYS.sharedData.alters) : sysAlterById(b.dataset.sysAlter);
+    openView((v) => viewSysAlterDetail(v, a, !inShared));
+  }));
+  $$('[data-sys-place]', view).forEach((b) => b.addEventListener('click', () => {
+    const inShared = SYS.sharedData && SYS.sharedData.places.some((p) => p.id === b.dataset.sysPlace);
+    const p = inShared ? SYS.sharedData.places.find((x) => x.id === b.dataset.sysPlace)
+      : SYS.places.find((x) => x.id === b.dataset.sysPlace);
+    openView((v) => viewSysPlaceDetail(v, p, inShared ? SYS.sharedData.alters : SYS.alters, !inShared));
+  }));
+  const inviteBtn = $('#sys-invite-new', view);
+  if (inviteBtn) inviteBtn.addEventListener('click', async () => {
+    try {
+      const code = generateInvitationCode() + generateInvitationCode().slice(0, 4);
+      const rows = await apiFetch('/rest/v1/system_invitations', { method: 'POST',
+        prefer: 'return=representation', body: { owner_id: currentUserId(), code } });
+      if (rows && rows[0]) SYS.invitations.unshift(rows[0]);
+      renderApp();
+    } catch (e) { const m = $('#sys-invite-msg', view); if (m) m.textContent = e.message; }
+  });
+  $$('[data-sys-copy]', view).forEach((b) => b.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(b.dataset.sysCopy); announce('Copié.'); }
+    catch (e) { announce('Copie impossible ici : sélectionne le texte à la main.'); }
+  }));
+  $$('[data-sys-share]', view).forEach((b) => b.addEventListener('click', async () => {
+    const link = b.dataset.sysShare;
+    if (navigator.share) { try { await navigator.share({ title: 'Invitation Kintsugi', text: 'Je t’invite à regarder mon système dans Kintsugi : ' + link, url: link }); } catch (e) { /* annulé */ } }
+    else { try { await navigator.clipboard.writeText(link); announce('Lien copié.'); } catch (e) { announce(link); } }
+  }));
+  $$('[data-sys-revoke]', view).forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await apiFetch('/rest/v1/system_invitations?id=eq.' + b.dataset.sysRevoke,
+        { method: 'PATCH', body: { revoked: true } });
+      SYS.invitations = SYS.invitations.filter((i) => i.id !== b.dataset.sysRevoke);
+      renderApp();
+    } catch (e) { announce(e.message); }
+  }));
+  $$('[data-sys-remove-access]', view).forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Retirer l’accès de ce proche à ton système ?')) return;
+    try {
+      await apiFetch('/rest/v1/system_access?owner_id=eq.' + currentUserId() + '&viewer_id=eq.' + b.dataset.sysRemoveAccess,
+        { method: 'DELETE' });
+      SYS.access = SYS.access.filter((a) => a.viewer_id !== b.dataset.sysRemoveAccess);
+      renderApp(); announce('Accès retiré.');
+    } catch (e) { announce(e.message); }
+  }));
+  const accept = async (code, msgEl) => {
+    try {
+      await apiFetch('/rest/v1/rpc/accept_system_invitation', { method: 'POST', body: { p_code: code } });
+      SYS.pendingCode = '';
+      await sysLoad(true);
+      renderApp(); announce('Invitation acceptée : tu peux regarder ce système.');
+    } catch (e) { if (msgEl) msgEl.textContent = e.message; }
+  };
+  const join = $('#sys-join', view);
+  if (join) join.addEventListener('click', () => accept($('#sys-join-code', view).value, $('#sys-join-msg2', view)));
+  const pending = $('#sys-accept-pending', view);
+  if (pending) pending.addEventListener('click', () => accept(SYS.pendingCode, $('#sys-join-msg', view)));
+  $$('[data-sys-shared]', view).forEach((b) => b.addEventListener('click', async () => {
+    const owner = b.dataset.sysShared;
+    try {
+      const [prof, alters, places, front] = await Promise.all([
+        apiFetch('/rest/v1/system_profiles?owner_id=eq.' + owner + '&select=*'),
+        apiFetch('/rest/v1/system_alters?owner_id=eq.' + owner + '&select=*&order=name.asc'),
+        apiFetch('/rest/v1/system_places?owner_id=eq.' + owner + '&select=*&order=name.asc'),
+        apiFetch('/rest/v1/system_front?owner_id=eq.' + owner + '&select=*')]);
+      SYS.sharedOwner = owner;
+      SYS.sharedData = { profile: prof && prof[0], alters: alters || [], places: places || [],
+        front: front && front[0] ? front[0].entries || [] : [] };
+      renderApp();
+    } catch (e) { announce(e.message); }
+  }));
+  $$('[data-sys-leave]', view).forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Quitter ce système partagé ? Tu ne pourras plus le regarder sans nouvelle invitation.')) return;
+    try {
+      await apiFetch('/rest/v1/system_access?owner_id=eq.' + b.dataset.sysLeave + '&viewer_id=eq.' + currentUserId(),
+        { method: 'DELETE' });
+      SYS.shared = SYS.shared.filter((a) => a.owner_id !== b.dataset.sysLeave);
+      if (SYS.sharedOwner === b.dataset.sysLeave) { SYS.sharedOwner = null; SYS.sharedData = null; }
+      renderApp();
+    } catch (e) { announce(e.message); }
+  }));
+  const imp = $('#sys-import', view);
+  if (imp) imp.addEventListener('change', () => sysImportIdentiss(imp.files && imp.files[0], view));
+}
+async function sysImportIdentiss(file, view) {
+  const msg = $('#sys-import-msg', view);
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const members = data.members || data.alters || [];
+    const places = data.places || [];
+    if (!Array.isArray(members)) throw new Error('Ce fichier ne ressemble pas à un export Identiss.');
+    if (!confirm('Importer ' + members.length + ' alter(s) et ' + places.length +
+      ' lieu(x) depuis Identiss ? Les alters déjà présents (même nom) ne seront pas doublés.')) return;
+    const byName = {};
+    SYS.alters.forEach((a) => { byName[sysNorm(a.name)] = a.id; });
+    const idMap = {};
+    const toInsert = [];
+    members.forEach((m) => {
+      const name = String(m.name || '').trim(); if (!name) return;
+      if (byName[sysNorm(name)]) { idMap[m.id] = byName[sysNorm(name)]; return; }
+      toInsert.push({ owner_id: currentUserId(), name, pronouns: m.pronouns || '', role: m.role || '',
+        color: m.color || '#db2777', symbol: m.symbol || '🌸',
+        photo: (m.photo || '').length <= 650000 ? m.photo || '' : '',
+        banner: (m.banner || '').length <= 650000 ? m.banner || '' : '',
+        about: m.about || m.description || '', soothes: m.soothes || '', avoid: m.avoid || '',
+        archived: !!m.archived, _oldId: m.id });
+    });
+    for (let i = 0; i < toInsert.length; i += 50) {
+      const chunk = toInsert.slice(i, i + 50).map(({ _oldId, ...rest }) => rest);
+      const rows = await apiFetch('/rest/v1/system_alters', { method: 'POST',
+        prefer: 'return=representation', body: chunk });
+      (rows || []).forEach((r, j) => { idMap[toInsert[i + j]._oldId] = r.id; });
+    }
+    const placeNames = {};
+    SYS.places.forEach((p) => { placeNames[sysNorm(p.name)] = true; });
+    const newPlaces = places.filter((p) => p.name && !placeNames[sysNorm(p.name)]).map((p) => ({
+      owner_id: currentUserId(), name: p.name, description: p.description || '',
+      image: (p.image || '').length <= 650000 ? p.image || '' : '',
+      symbol: p.symbol || '🏡', color: p.color || '#db2777',
+      x: Math.min(100, Math.max(0, Number(p.x) || 50)), y: Math.min(100, Math.max(0, Number(p.y) || 50)),
+      resident_ids: (p.residentIds || p.resident_ids || []).map((id) => idMap[id]).filter(Boolean)
+    }));
+    if (newPlaces.length) await apiFetch('/rest/v1/system_places', { method: 'POST', body: newPlaces });
+    await sysLoad(true);
+    renderApp();
+    announce('Import terminé : ' + toInsert.length + ' alter(s) et ' + newPlaces.length + ' lieu(x) ajoutés.');
+  } catch (e) { if (msg) msg.textContent = e.message || 'Import impossible.'; }
+}
+function viewSysFront(view) {
+  const current = {};
+  SYS.front.forEach((e) => { current[e.alter_id] = e.presence; });
+  const alters = SYS.alters.filter((a) => !a.archived)
+    .sort((a, b) => ((current[b.id] ? 1 : 0) - (current[a.id] ? 1 : 0)) || a.name.localeCompare(b.name, 'fr'));
+  view.innerHTML = backBtn('Mon système') + '<h1>Qui front ?</h1>' +
+    '<p class="screen-sub">Cherche un alter, puis choisis Front, Co-front ou Co-conscient. Laisse « Absent » pour les autres.</p>' +
+    '<div class="card">' + sysSearchHtml('sys-front-search', '') +
+    '<p id="sys-front-count" class="muted" aria-live="polite"></p>' +
+    (alters.length ? '<ul class="list">' + alters.map((a) =>
+      '<li data-sys-front-row="' + sysEsc(sysNorm(a.name + ' ' + (a.pronouns || ''))) + '">' +
+      '<div class="row">' + sysAvatar(a, 48) + '<span class="grow"><strong>' + sysEsc(a.name) + '</strong></span>' +
+      '<label class="sr-only" for="front-' + a.id + '">Présence de ' + sysEsc(a.name) + '</label>' +
+      '<select id="front-' + a.id + '" data-sys-front="' + a.id + '" style="min-height:52px">' +
+      [['', 'Absent'], ['front', 'Front'], ['co-front', 'Co-front'], ['co-conscient', 'Co-conscient']]
+        .map(([v, l]) => '<option value="' + v + '"' + ((current[a.id] || '') === v ? ' selected' : '') + '>' + l + '</option>').join('') +
+      '</select></div></li>').join('') + '</ul>'
+      : '<p class="muted">Ajoute d’abord un alter.</p>') +
+    '<button type="button" class="btn btn-primary btn-big" id="sys-front-save">Enregistrer le front</button>' +
+    '<p id="sys-front-msg" class="info" role="status"></p></div>';
+  bindCommon(view);
+  const updateCount = () => {
+    const chosen = $$('[data-sys-front]', view).filter((s) => s.value).length;
+    const el = $('#sys-front-count', view);
+    if (el) el.textContent = chosen + ' alter(s) présent(s).';
+  };
+  bindAlterSearch(view, 'sys-front-search', 'data-sys-front-row');
+  $$('[data-sys-front]', view).forEach((s) => s.addEventListener('change', updateCount));
+  updateCount();
+  $('#sys-front-save', view).addEventListener('click', async () => {
+    const entries = $$('[data-sys-front]', view).filter((s) => s.value)
+      .map((s) => ({ alter_id: s.dataset.sysFront, presence: s.value }));
+    try {
+      await apiFetch('/rest/v1/system_front?on_conflict=owner_id', { method: 'POST',
+        prefer: 'resolution=merge-duplicates',
+        body: { owner_id: currentUserId(), entries, updated_at: new Date().toISOString() } });
+      SYS.front = entries;
+      openView(viewSysteme); announce('Front enregistré.');
+    } catch (e) { $('#sys-front-msg', view).textContent = e.message; }
+  });
+}
+function viewSysAlterDetail(view, a, editable) {
+  if (!a) { view.innerHTML = backBtn('Système') + '<p>Alter introuvable.</p>'; bindCommon(view); return; }
+  const places = (editable ? SYS.places : (SYS.sharedData ? SYS.sharedData.places : []))
+    .filter((p) => (p.resident_ids || []).includes(a.id));
+  view.innerHTML = backBtn('Système') +
+    (a.banner ? '<img class="sys-banner" src="' + sysEsc(a.banner) + '" alt="">' : '') +
+    '<div class="card"><div class="row">' + sysAvatar(a, 72) + '<span class="grow"><h1>' + sysEsc(a.name) + '</h1>' +
+    (a.pronouns ? '<p class="muted">Pronoms : ' + sysEsc(a.pronouns) + '</p>' : '') +
+    (a.role ? '<p>Rôle : ' + sysEsc(a.role) + '</p>' : '') + '</span></div>' +
+    (a.about ? '<h2>À propos</h2><p>' + sysEsc(a.about).replace(/\n/g, '<br>') + '</p>' : '') +
+    (a.soothes ? '<h2>Ce qui l’apaise</h2><p>' + sysEsc(a.soothes).replace(/\n/g, '<br>') + '</p>' : '') +
+    (a.avoid ? '<h2>À éviter</h2><p>' + sysEsc(a.avoid).replace(/\n/g, '<br>') + '</p>' : '') +
+    (places.length ? '<h2>Vit dans l’inner</h2><p>' + sysEsc(places.map((p) => p.name).join(', ')) + '</p>' : '') +
+    (editable ? '<button type="button" class="btn btn-primary btn-big" id="sys-alter-edit">Modifier cet alter</button>' : '') +
+    '</div>';
+  bindCommon(view);
+  const edit = $('#sys-alter-edit', view);
+  if (edit) edit.addEventListener('click', () => openView((v) => viewSysAlterForm(v, a)));
+}
+function viewSysAlterForm(view, a) {
+  const v = a || { name: '', pronouns: '', role: '', color: '#db2777', symbol: '🌸', about: '', soothes: '', avoid: '', archived: false };
+  view.innerHTML = backBtn('Mon système') + '<h1>' + (a ? 'Modifier l’alter' : 'Ajouter un alter') + '</h1>' +
+    '<div class="card"><form id="sys-alter-form">' +
+    '<label class="field"><span>Nom *</span><input type="text" id="sa-name" required value="' + sysEsc(v.name) + '"></label>' +
+    '<label class="field"><span>Pronoms (elle, il, iel…)</span><input type="text" id="sa-pronouns" value="' + sysEsc(v.pronouns) + '"></label>' +
+    '<label class="field"><span>Rôle</span><input type="text" id="sa-role" value="' + sysEsc(v.role) + '"></label>' +
+    '<div class="row"><label class="field grow"><span>Couleur</span><input type="color" id="sa-color" value="' + sysEsc(v.color || '#db2777') + '"></label>' +
+    '<label class="field grow"><span>Symbole</span><input type="text" id="sa-symbol" maxlength="4" value="' + sysEsc(v.symbol || '🌸') + '"></label></div>' +
+    '<label class="field"><span>Photo</span><input type="file" id="sa-photo" accept="image/*"></label>' +
+    (v.photo ? '<img class="sys-banner" src="' + sysEsc(v.photo) + '" alt="Photo actuelle">' : '') +
+    '<label class="field"><span>Bannière</span><input type="file" id="sa-banner" accept="image/*"></label>' +
+    (v.banner ? '<img class="sys-banner" src="' + sysEsc(v.banner) + '" alt="Bannière actuelle">' : '') +
+    '<label class="field"><span>À propos</span><textarea id="sa-about" rows="3">' + sysEsc(v.about) + '</textarea></label>' +
+    '<label class="field"><span>Ce qui l’apaise</span><textarea id="sa-soothes" rows="2">' + sysEsc(v.soothes) + '</textarea></label>' +
+    '<label class="field"><span>À éviter</span><textarea id="sa-avoid" rows="2">' + sysEsc(v.avoid) + '</textarea></label>' +
+    '<label class="check"><input type="checkbox" id="sa-archived"' + (v.archived ? ' checked' : '') + '> <span>Archivé (n’apparaît plus au front)</span></label>' +
+    '<p id="sa-msg" class="error" role="alert"></p>' +
+    '<button type="submit" class="btn btn-primary btn-big">Enregistrer</button></form>' +
+    (a ? '<button type="button" class="btn btn-ghost btn-big" id="sa-delete">Supprimer cet alter</button>' : '') + '</div>';
+  bindCommon(view);
+  $('#sys-alter-form', view).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const msg = $('#sa-msg', view);
+    try {
+      const body = { owner_id: currentUserId(), name: $('#sa-name', view).value.trim(),
+        pronouns: $('#sa-pronouns', view).value.trim(), role: $('#sa-role', view).value.trim(),
+        color: $('#sa-color', view).value, symbol: $('#sa-symbol', view).value.trim() || '🌸',
+        about: $('#sa-about', view).value.trim(), soothes: $('#sa-soothes', view).value.trim(),
+        avoid: $('#sa-avoid', view).value.trim(), archived: $('#sa-archived', view).checked,
+        updated_at: new Date().toISOString() };
+      if (!body.name) throw new Error('Le nom est obligatoire.');
+      const pf = $('#sa-photo', view).files[0], bf = $('#sa-banner', view).files[0];
+      if (pf) body.photo = await sysCompressImage(pf);
+      if (bf) body.banner = await sysCompressImage(bf);
+      if (a) await apiFetch('/rest/v1/system_alters?id=eq.' + a.id, { method: 'PATCH', body });
+      else await apiFetch('/rest/v1/system_alters', { method: 'POST', body });
+      await sysLoad(true); openView(viewSysteme); announce('Alter enregistré.');
+    } catch (ex) { msg.textContent = ex.message; }
+  });
+  const del = $('#sa-delete', view);
+  if (del) del.addEventListener('click', async () => {
+    if (!confirm('Supprimer définitivement cet alter ?')) return;
+    try {
+      await apiFetch('/rest/v1/system_alters?id=eq.' + a.id, { method: 'DELETE' });
+      SYS.front = SYS.front.filter((e) => e.alter_id !== a.id);
+      await sysLoad(true); openView(viewSysteme);
+    } catch (e) { announce(e.message); }
+  });
+}
+function viewSysPlaceDetail(view, p, alters, editable) {
+  if (!p) { view.innerHTML = backBtn('Système') + '<p>Lieu introuvable.</p>'; bindCommon(view); return; }
+  const residents = (p.resident_ids || []).map((id) => sysAlterById(id, alters)).filter(Boolean);
+  view.innerHTML = backBtn('Système') + '<h1>' + sysEsc(p.symbol || '🏡') + ' ' + sysEsc(p.name) + '</h1>' +
+    '<div class="card">' + (p.image ? '<img class="sys-banner" src="' + sysEsc(p.image) + '" alt="">' : '') +
+    (p.description ? '<p>' + sysEsc(p.description).replace(/\n/g, '<br>') + '</p>' : '') +
+    '<h2>Alters qui y vivent</h2>' + (residents.length
+      ? '<ul class="list">' + residents.map((r) => '<li><div class="row">' + sysAvatar(r, 48) +
+        '<strong class="grow">' + sysEsc(r.name) + '</strong></div></li>').join('') + '</ul>'
+      : '<p class="muted">Personne pour l’instant.</p>') +
+    (editable ? '<button type="button" class="btn btn-primary btn-big" id="sys-place-edit">Modifier ce lieu</button>' : '') + '</div>';
+  bindCommon(view);
+  const edit = $('#sys-place-edit', view);
+  if (edit) edit.addEventListener('click', () => openView((v) => viewSysPlaceForm(v, p)));
+}
+function viewSysPlaceForm(view, p) {
+  const v = p || { name: '', description: '', symbol: '🏡', color: '#db2777', x: 50, y: 50, resident_ids: [] };
+  const residents = v.resident_ids || [];
+  const alters = SYS.alters.filter((a) => !a.archived || residents.includes(a.id))
+    .sort((a, b) => (residents.includes(b.id) - residents.includes(a.id)) || a.name.localeCompare(b.name, 'fr'));
+  view.innerHTML = backBtn('Mon système') + '<h1>' + (p ? 'Modifier le lieu' : 'Ajouter un lieu') + '</h1>' +
+    '<div class="card"><form id="sys-place-form">' +
+    '<label class="field"><span>Nom du lieu *</span><input type="text" id="sp-name" required value="' + sysEsc(v.name) + '"></label>' +
+    '<label class="field"><span>Description</span><textarea id="sp-desc" rows="3">' + sysEsc(v.description) + '</textarea></label>' +
+    '<div class="row"><label class="field grow"><span>Symbole</span><input type="text" id="sp-symbol" maxlength="4" value="' + sysEsc(v.symbol || '🏡') + '"></label>' +
+    '<label class="field grow"><span>Couleur</span><input type="color" id="sp-color" value="' + sysEsc(v.color || '#db2777') + '"></label></div>' +
+    '<label class="field"><span>Image du lieu</span><input type="file" id="sp-image" accept="image/*"></label>' +
+    (v.image ? '<img class="sys-banner" src="' + sysEsc(v.image) + '" alt="Image actuelle">' : '') +
+    '<p><strong>Position sur la carte</strong><br><span class="muted">Touche la carte pour poser le lieu, ou utilise les curseurs.</span></p>' +
+    '<div class="sys-map" id="sp-map" role="button" tabindex="0" aria-label="Carte : toucher pour placer le lieu">' +
+    '<span class="sys-place sys-place-preview" id="sp-preview" style="left:' + Number(v.x) + '%;top:' + Number(v.y) + '%"><strong>' + sysEsc(v.name || 'Lieu') + '</strong></span></div>' +
+    '<label class="field"><span>Horizontal</span><input type="range" id="sp-x" min="2" max="98" value="' + Number(v.x) + '"></label>' +
+    '<label class="field"><span>Vertical</span><input type="range" id="sp-y" min="2" max="98" value="' + Number(v.y) + '"></label>' +
+    '<h2>Alters qui y vivent</h2>' + sysSearchHtml('sp-resident-search', '') +
+    (alters.length ? alters.map((a) =>
+      '<label class="check" data-sp-row="' + sysEsc(sysNorm(a.name + ' ' + (a.pronouns || ''))) + '">' +
+      '<input type="checkbox" data-sp-resident value="' + a.id + '"' + (residents.includes(a.id) ? ' checked' : '') + '> ' +
+      '<span>' + sysEsc(a.name) + (a.pronouns ? ' (' + sysEsc(a.pronouns) + ')' : '') + '</span></label>').join('')
+      : '<p class="muted">Ajoute d’abord un alter.</p>') +
+    '<p id="sp-msg" class="error" role="alert"></p>' +
+    '<button type="submit" class="btn btn-primary btn-big">Enregistrer</button></form>' +
+    (p ? '<button type="button" class="btn btn-ghost btn-big" id="sp-delete">Supprimer ce lieu</button>' : '') + '</div>';
+  bindCommon(view);
+  bindAlterSearch(view, 'sp-resident-search', 'data-sp-row');
+  const preview = $('#sp-preview', view), xIn = $('#sp-x', view), yIn = $('#sp-y', view);
+  const syncPreview = () => { preview.style.left = xIn.value + '%'; preview.style.top = yIn.value + '%'; };
+  xIn.addEventListener('input', syncPreview); yIn.addEventListener('input', syncPreview);
+  const map = $('#sp-map', view);
+  const placeFromEvent = (e) => {
+    const r = map.getBoundingClientRect();
+    xIn.value = Math.min(98, Math.max(2, Math.round((e.clientX - r.left) / r.width * 100)));
+    yIn.value = Math.min(98, Math.max(2, Math.round((e.clientY - r.top) / r.height * 100)));
+    syncPreview();
+  };
+  map.addEventListener('click', placeFromEvent);
+  map.addEventListener('pointermove', (e) => { if (e.buttons) placeFromEvent(e); });
+  $('#sys-place-form', view).addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const body = { owner_id: currentUserId(), name: $('#sp-name', view).value.trim(),
+        description: $('#sp-desc', view).value.trim(), symbol: $('#sp-symbol', view).value.trim() || '🏡',
+        color: $('#sp-color', view).value, x: Number(xIn.value), y: Number(yIn.value),
+        resident_ids: $$('[data-sp-resident]:checked', view).map((c) => c.value),
+        updated_at: new Date().toISOString() };
+      if (!body.name) throw new Error('Le nom du lieu est obligatoire.');
+      const f = $('#sp-image', view).files[0];
+      if (f) body.image = await sysCompressImage(f);
+      if (p) await apiFetch('/rest/v1/system_places?id=eq.' + p.id, { method: 'PATCH', body });
+      else await apiFetch('/rest/v1/system_places', { method: 'POST', body });
+      SYS.tab = 'inner';
+      await sysLoad(true); openView(viewSysteme); announce('Lieu enregistré.');
+    } catch (ex) { $('#sp-msg', view).textContent = ex.message; }
+  });
+  const del = $('#sp-delete', view);
+  if (del) del.addEventListener('click', async () => {
+    if (!confirm('Supprimer définitivement ce lieu ?')) return;
+    try {
+      await apiFetch('/rest/v1/system_places?id=eq.' + p.id, { method: 'DELETE' });
+      SYS.tab = 'inner'; await sysLoad(true); openView(viewSysteme);
+    } catch (e) { announce(e.message); }
+  });
+}
+function systemSettingsHtml() {
+  const cur = SYS.profile ? SYS.profile.is_system : null;
+  return '<div class="card settings-group"><h2>Système et alters</h2>' +
+    '<p>' + (cur === true ? 'Tu es noté·e comme <strong>système</strong> : tu peux noter tes alters, ton front et ton inner world, et inviter des proches à les regarder.'
+      : cur === false ? 'Tu es noté·e comme <strong>non-système</strong> : tu peux regarder les systèmes des personnes qui t’invitent.'
+      : 'Tu n’as pas encore choisi. Tu peux le faire ici ou sur l’accueil.') + '</p>' +
+    '<div class="row"><button type="button" class="btn ' + (cur === true ? 'btn-primary' : 'btn-ghost') + '" id="set-sys-yes">Je suis un système</button>' +
+    '<button type="button" class="btn ' + (cur === false ? 'btn-primary' : 'btn-ghost') + '" id="set-sys-no">Je ne suis pas un système</button></div>' +
+    '<button type="button" class="btn btn-ghost btn-big" data-action="go-systeme">Ouvrir l’espace système</button>' +
+    '<p id="set-sys-msg" class="info" role="status"></p></div>';
+}
+function bindSystemSettings(view) {
+  if (!SYS.loaded) sysLoad().then(() => { if (currentView === viewSettings) renderApp(); });
+  const choose = async (v) => {
+    try { await sysSetChoice(v); renderApp(); announce('Choix enregistré.'); }
+    catch (e) { const m = $('#set-sys-msg', view); if (m) m.textContent = e.message; }
+  };
+  const y = $('#set-sys-yes', view), n = $('#set-sys-no', view);
+  if (y) y.addEventListener('click', () => choose(true));
+  if (n) n.addEventListener('click', () => choose(false));
+}
+
 /* ============ Actions communes ============ */
 function bindCommon(view) {
   $$('[data-action]', view).forEach((b) => {
@@ -4129,6 +4737,7 @@ function bindCommon(view) {
       else if (a === 'go-fiche') openView(viewFiche);
       else if (a === 'go-how') openView(viewHow);
       else if (a === 'go-settings') openView(viewSettings);
+      else if (a === 'go-systeme') openView(viewSysteme);
       else if (a === 'go-jd') openJourDifficile('app');
     });
   });
@@ -4203,6 +4812,10 @@ function init() {
     if (t) applyNotifTarget(t);
   });
   const start = () => {
+    try {
+      const code = new URLSearchParams(location.search).get('systeme');
+      if (code) SYS.pendingCode = code;
+    } catch (e) { /* rien */ }
     // Lien profond d'une notification (#notif-binome, #notif-agenda…)
     const nt = notifTargetFromUrl(location.hash);
     if (nt) pendingNotifTarget = nt;
